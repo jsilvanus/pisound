@@ -49,7 +49,7 @@ export class SoundwebSimulator extends EventEmitter {
     } else if (msgType === MSG_SET_PERCENT) {
       const paramId = body.readUInt16BE(7);
       const scaledVal = body.readUInt32BE(9);
-      const volumePercent = Math.round((scaledVal / 65536) * 100);
+      const volumePercent = Math.round(scaledVal / 65536);
       this.emit('sim_volume', { objId, paramId, volumePercent });
     }
 

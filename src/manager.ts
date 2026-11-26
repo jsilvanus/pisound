@@ -29,6 +29,8 @@ import {
   buildRecallPresetPacket,
   buildSetGainPercentPacket,
   buildSetMutePacket,
+  buildSubscribePercentPacket,
+  buildSubscribeStatePacket,
   paramIdForChannelGain,
   paramIdForChannelMute,
 } from './protocol/london-di.js';
@@ -809,6 +811,11 @@ export class SoundManager extends EventEmitter {
       this.emit('connection_change', status);
     });
 
+    // When connection is established with live DSP, subscribe to live channel state & mix levels
+    this.soundweb.on('connected', () => {
+      this.subscribeLiveDspState();
+    });
+
     // Two-way synchronization: handle parameter changes arriving from physical DSP (AMX, iPad Mika)
     this.soundweb.on('message', (body: Buffer) => {
       this.handleIncomingLondonDi(body);
@@ -842,6 +849,30 @@ export class SoundManager extends EventEmitter {
     }
   }
 
+  /**
+   * Subscribes to live channel gains, mutes, and master mix levels on the Soundweb DSP.
+   * Soundweb responds immediately with current values upon receiving a subscribe packet.
+   */
+  public subscribeLiveDspState(rateMs = 100): void {
+    // 1. Subscribe to input channels (gain & mute)
+    for (const ch of this.channels.values()) {
+      const { nodeId, objectId, gainParam, muteParam } = this.getChannelSendParams(ch);
+      this.soundweb.send(buildSubscribePercentPacket(gainParam, rateMs, nodeId, objectId));
+      this.soundweb.send(buildSubscribeStatePacket(muteParam, rateMs, nodeId, objectId));
+    }
+
+    // 2. Subscribe to mix masters (volume & mute)
+    for (const mix of this.mixConfigs.values()) {
+      if (!mix.objectId) continue;
+      const objId = Buffer.from(mix.objectId);
+      const nodeId = mix.nodeId ?? DEFAULT_NODE_ID;
+      const gainParam = mix.masterParamId ?? 0;
+      const muteParam = gainParam + 1;
+      this.soundweb.send(buildSubscribePercentPacket(gainParam, rateMs, nodeId, objId));
+      this.soundweb.send(buildSubscribeStatePacket(muteParam, rateMs, nodeId, objId));
+    }
+  }
+
   private handleIncomingLondonDi(body: Buffer): void {
     if (body.length < 13) return;
     const msgType = body[0];
@@ -851,6 +882,7 @@ export class SoundManager extends EventEmitter {
 
     if (msgType === MSG_SET) {
       const isMuted = val !== 0;
+      // Check channels
       for (const ch of this.channels.values()) {
         const chObj = ch.objectId ? Buffer.from(ch.objectId) : DEFAULT_OBJECT_ID;
         const chMuteParam = ch.muteParamId ?? paramIdForChannelMute(ch.channelIndex);
@@ -858,11 +890,29 @@ export class SoundManager extends EventEmitter {
           ch.isOn = !isMuted;
           ch.lastChangedAt = new Date().toISOString();
           this.emit('mic_change', ch);
-          break;
+          return;
+        }
+      }
+
+      // Check mix masters
+      for (const [mixId, mix] of this.mixConfigs.entries()) {
+        if (!mix.objectId) continue;
+        const mixObj = Buffer.from(mix.objectId);
+        const muteParam = (mix.masterParamId ?? 0) + 1;
+        if (mixObj.equals(objId) && muteParam === paramId) {
+          const master = this.mixMasterStates.get(mixId);
+          if (master) {
+            master.isMuted = isMuted;
+            this.emit('mix_master_change', master);
+          }
+          return;
         }
       }
     } else if (msgType === MSG_SET_PERCENT) {
-      const volumePercent = Math.round((val / 65536) * 100);
+      // 1% = 65536, e.g. 75% = 4915200
+      const volumePercent = Math.max(0, Math.min(100, Math.round(val / 65536)));
+
+      // Check channels
       for (const ch of this.channels.values()) {
         const chObj = ch.objectId ? Buffer.from(ch.objectId) : DEFAULT_OBJECT_ID;
         const chGainParam = ch.gainParamId ?? paramIdForChannelGain(ch.channelIndex);
@@ -871,7 +921,22 @@ export class SoundManager extends EventEmitter {
           ch.baseVolumePercent = volumePercent;
           ch.lastChangedAt = new Date().toISOString();
           this.emit('mic_change', ch);
-          break;
+          return;
+        }
+      }
+
+      // Check mix masters
+      for (const [mixId, mix] of this.mixConfigs.entries()) {
+        if (!mix.objectId) continue;
+        const mixObj = Buffer.from(mix.objectId);
+        const gainParam = mix.masterParamId ?? 0;
+        if (mixObj.equals(objId) && gainParam === paramId) {
+          const master = this.mixMasterStates.get(mixId);
+          if (master) {
+            master.volumePercent = volumePercent;
+            this.emit('mix_master_change', master);
+          }
+          return;
         }
       }
     }

@@ -36,8 +36,14 @@ export const BSS_OBJECT_IDS = {
   MIC_MIXER: Buffer.from([0x00, 0x01, 0x04]),
   // Under-Pulpit Floor Drops (Liitännät saarnatuolin alla 1-8) - Obj 357 (0x0165)
   PATCH_MICS: Buffer.from([0x00, 0x01, 0x65]),
-  // Web Radio / Stream output volume & mute - Obj 360 (0x0168)
+  // BSS London DI: 1% = 65536, 100% = 6553600 (0x00640000).
   RADIO_VOL: Buffer.from([0x00, 0x01, 0x68]),
+  // Matrix router / mixer - Obj 334 (0x014E, P71)
+  // Output 12 -> RADIO VOL (Obj 360), Output 13 -> StreamL, Output 14 -> StreamR
+  ROUTER_P71: Buffer.from([0x00, 0x01, 0x4e]),
+  // Output meters - Obj 356 (0x0164, P85)
+  // Ch 4: Radio, Ch 5: StreamL, Ch 6: StreamR
+  METERS_P85: Buffer.from([0x00, 0x01, 0x64]),
   // Cantor monitor gain - Obj 358 (0x0166)
   KANTTORI_GAIN: Buffer.from([0x00, 0x01, 0x66]),
   // WL to Mixer router (0 = SQ-5 console via Dante, 1 = Automixer) - Obj 257 (0x0101)
@@ -179,7 +185,8 @@ export function buildSetMutePacket(
 
 /**
  * Builds a Set Gain Percent packet (0-100%).
- * Soundweb London uses 16-bit integer 0..65536 for percentage.
+ * Soundweb London DI represents percentage as a 32-bit integer where 1% = 65536,
+ * so 0..100% scales to 0..6553600 (e.g. 100% = 0x00640000, 75% = 4915200, 73.73% = 4831764).
  */
 export function buildSetGainPercentPacket(
   paramId: number,
@@ -188,7 +195,7 @@ export function buildSetGainPercentPacket(
   objectId: Buffer = DEFAULT_OBJECT_ID
 ): Buffer {
   const clamped = Math.max(0, Math.min(100, percent0to100));
-  const scaled = Math.round((clamped / 100) * 65536);
+  const scaled = Math.round(clamped * 65536);
 
   const body = Buffer.alloc(13);
   body[0] = MSG_SET_PERCENT;

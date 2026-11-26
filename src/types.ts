@@ -51,8 +51,8 @@ export const DEFAULT_MIXES: AudioMixConfig[] = [
     defaultMasterVolume: 85,
     defaultEnabled: true,
     nodeId: 1,
-    objectId: [0x00, 0x01, 0x4d], // WL Mixer (Obj 333)
-    masterParamId: 0,
+    objectId: [0x00, 0x01, 0x4e], // Matrix Router P71 (Obj 334) -> StreamL / StreamR
+    masterParamId: 17920, // P71 Output 13 Gain (StreamL master cross-point from Mic Mixer/inputs)
   },
   {
     id: 'webradio',

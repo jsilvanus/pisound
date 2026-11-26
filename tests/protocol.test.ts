@@ -60,6 +60,8 @@ test('protocol: builds correct set gain percent packet', () => {
   assert.equal(decoded[0], MSG_SET_PERCENT);
   assert.equal(decoded.readUInt16BE(7), 300); // paramId
   const scaled = decoded.readUInt32BE(9);
-  const percent = Math.round((scaled / 65536) * 100);
+  // Soundweb London DI: 1% = 65536, 75% = 75 * 65536 = 4915200 (0x004B0000)
+  assert.equal(scaled, 75 * 65536);
+  const percent = Math.round(scaled / 65536);
   assert.equal(percent, 75);
 });

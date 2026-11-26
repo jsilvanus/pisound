@@ -157,9 +157,9 @@ test('manager: two-way concurrent synchronization when external AMX or iPad move
   assert.equal(micChangeEventReceived, true);
 
   // Now simulate someone moving the fader on iPad Mika:
-  // Msg 0x8D (SET_PERCENT), Object 333, paramId 0 (Kapula 1 gain), val 85% = 55706 (0xD99A)
+  // Msg 0x8D (SET_PERCENT), Object 333, paramId 0 (Kapula 1 gain), val 85% = 85 * 65536 = 5570560 (0x00550000 = [0, 85, 0, 0])
   const incomingGain = Buffer.from([
-    0x8d, 0x00, 0x01, 0x03, 0x00, 0x01, 0x4d, 0x00, 0x00, 0x00, 0x00, 0xd9, 0x9a,
+    0x8d, 0x00, 0x01, 0x03, 0x00, 0x01, 0x4d, 0x00, 0x00, 0x00, 0x55, 0x00, 0x00,
   ]);
 
   (manager as any).handleIncomingLondonDi(incomingGain);
