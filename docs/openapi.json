@@ -4,7 +4,7 @@
     "title": "pisound API",
     "version": "0.1.0",
     "summary": "Sound, microphone and DSP controller for the BSS Soundweb London BLU-100 (HiQnet London DI).",
-    "description": "REST and SSE API of the pisound service (default port 3105).\n\nWrite safety for the DSP:\n- Every new DSP write goes through the change gate. Set routes under /api/v1/dsp/* and the preset and reset routes only PROPOSE a change (HTTP 202). Nothing is sent until the gate's final confirmation (POST /api/v1/dsp/changes/{id}/confirm).\n- The gate is off unless PISOUND_DSP_WRITE=confirm. In off mode every proposal is refused with 403 dsp_write_disabled.\n- Zone pa (anything that can reach the PA) needs two confirmations. Step 2 must carry the restatementHash returned with the proposal after step 1.\n\nKnown gap: the older mic and mix endpoints (mics state, volume, solo, profile, groups mute-all and unmute-all, mixes master and channel, and the AGC agc-pi loop) still write to the DSP directly. They are NOT behind PISOUND_DSP_WRITE."
+    "description": "REST and SSE API of the pisound service (default port 3105).\n\nWrite safety for the DSP:\n- Every new DSP write goes through the change gate. Set routes under /api/v1/dsp/* and the preset and reset routes only PROPOSE a change (HTTP 202). Nothing is sent until the gate's final confirmation (POST /api/v1/dsp/changes/{id}/confirm).\n- The write gate has two layers. Hard: PISOUND_DSP_WRITE=confirm (env, default off). Soft: PUT /api/v1/dsp/gate {mode: off|confirm}, starts off at every start-up and can never be confirm while hard is off (409 hard_gate_off). Effective = confirm only when both are confirm. While the gate is off every proposal is refused with 403 dsp_write_disabled, and state and packets are untouched.\n- Zone pa (anything that can reach the PA) needs two confirmations. Step 2 must carry the restatementHash returned with the proposal after step 1.\n\nThe older mic and mix write endpoints (mics state, toggle, solo, volume, profile, groups mute-all and unmute-all, mixes master and channel) are proposals through the same gate: 202 with a proposal, 403 while the gate is off. Known gap: the AGC agc-pi loop still writes to the DSP directly; it gets its own gate (AGC gate, pending)."
   },
   "servers": [
     {
@@ -18,11 +18,11 @@
   ],
   "tags": [
     { "name": "core", "description": "Health, probe, status, profiles, events and this document." },
-    { "name": "mics", "description": "Microphone channels and mic groups (older direct-write endpoints, see the known gap)." },
-    { "name": "mixes", "description": "Audio mixes (sali, striimi, webradio) and channel sends. Older direct-write endpoints." },
+    { "name": "mics", "description": "Microphone channels and mic groups. State, toggle, solo, volume, profile and group mute are proposals through the DSP write gate (202). AGC and EQ are local configuration and send nothing." },
+    { "name": "mixes", "description": "Audio mixes (sali, striimi, webradio) and channel sends. Master and channel writes are proposals through the DSP write gate (202)." },
     { "name": "presets", "description": "Routing presets and reset. Zone pa: proposed, then confirmed through the gate." },
     { "name": "dsp-read", "description": "Read-only DSP views from the value cache and the point catalog. Never sends to the DSP." },
-    { "name": "dsp-write", "description": "DSP change gate: proposals, confirmation and the audit log. Gated by PISOUND_DSP_WRITE." }
+    { "name": "dsp-write", "description": "DSP change gate: proposals, confirmation, the audit log and the soft layer (GET/PUT /api/v1/dsp/gate). Hard layer is PISOUND_DSP_WRITE (env)." }
   ],
   "paths": {
     "/health": {
@@ -30,7 +30,7 @@
         "tags": ["core"],
         "operationId": "getHealth",
         "summary": "Service health",
-        "description": "The service is ok even when the DSP is offline (the AV system is often off). status is degraded only when the DSP is neither connected nor simulated.",
+        "description": "The service is ok even when the DSP is offline (the AV system is often off). status is degraded only when the DSP is neither connected nor simulated. writeGate shows both layers of the DSP write gate (hard, soft, effective).",
         "responses": {
           "200": {
             "description": "Health",
@@ -128,7 +128,7 @@
         "tags": ["core"],
         "operationId": "streamEvents",
         "summary": "Server-Sent Events stream",
-        "description": "Sends an initial snapshot event, then one event per change. Event names: snapshot (data: Status), mic_change (data: Channel), preset_change, bulk_change, mix_master_change (data: MixMasterState), mix_channel_change, dsp_value (data: DspValue, live DSP reads).",
+        "description": "Sends an initial snapshot event, then one event per change. Event names: snapshot (data: Status), mic_change (data: Channel), preset_change, bulk_change, mix_master_change (data: MixMasterState), mix_channel_change, dsp_value (data: DspValue, live DSP reads), gate_change (data: WriteGate, when either layer of the write gate changes).",
         "responses": {
           "200": {
             "description": "text/event-stream",
@@ -181,13 +181,22 @@
       "post": {
         "tags": ["mics"],
         "operationId": "setMicState",
-        "summary": "Mute or unmute a microphone (direct write, see known gap)",
+        "summary": "Propose a microphone on/off change (zone pa; applied only after confirmation)",
         "parameters": [{ "$ref": "#/components/parameters/MicId" }],
         "requestBody": { "required": true, "content": { "application/json": { "schema": { "type": "object", "required": ["on"], "properties": { "on": { "type": "boolean" } } } } } },
         "responses": {
-          "200": { "description": "Updated channel", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ChannelResult" } } } },
-          "400": { "$ref": "#/components/responses/BadRequest" },
-          "404": { "$ref": "#/components/responses/NotFound" }
+          "202": {
+            "$ref": "#/components/responses/ProposalAccepted"
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "403": {
+            "$ref": "#/components/responses/DspWriteDisabled"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          }
         }
       }
     },
@@ -195,11 +204,18 @@
       "post": {
         "tags": ["mics"],
         "operationId": "toggleMic",
-        "summary": "Toggle a microphone on or off (direct write, see known gap)",
+        "summary": "Propose a microphone toggle (zone pa)",
         "parameters": [{ "$ref": "#/components/parameters/MicId" }],
         "responses": {
-          "200": { "description": "Updated channel", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ChannelResult" } } } },
-          "404": { "$ref": "#/components/responses/NotFound" }
+          "202": {
+            "$ref": "#/components/responses/ProposalAccepted"
+          },
+          "403": {
+            "$ref": "#/components/responses/DspWriteDisabled"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          }
         }
       }
     },
@@ -207,22 +223,18 @@
       "post": {
         "tags": ["mics"],
         "operationId": "soloMic",
-        "summary": "Solo a wireless microphone (mutes the other wireless mics; direct write, see known gap)",
+        "summary": "Propose solo of a microphone (zone pa; mutes the other mics of its group)",
         "parameters": [{ "$ref": "#/components/parameters/MicId" }],
         "responses": {
-          "200": {
-            "description": "Soloed channel",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "type": "object",
-                  "required": ["ok", "solo", "channel"],
-                  "properties": { "ok": { "type": "boolean" }, "solo": { "type": "string" }, "channel": { "$ref": "#/components/schemas/Channel" } }
-                }
-              }
-            }
+          "202": {
+            "$ref": "#/components/responses/ProposalAccepted"
           },
-          "404": { "$ref": "#/components/responses/NotFound" }
+          "403": {
+            "$ref": "#/components/responses/DspWriteDisabled"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          }
         }
       }
     },
@@ -230,13 +242,22 @@
       "post": {
         "tags": ["mics"],
         "operationId": "setMicVolume",
-        "summary": "Set the fader of a microphone (direct write, see known gap)",
+        "summary": "Propose a microphone fader change (zone pa)",
         "parameters": [{ "$ref": "#/components/parameters/MicId" }],
         "requestBody": { "required": true, "content": { "application/json": { "schema": { "type": "object", "required": ["volumePercent"], "properties": { "volumePercent": { "type": "number", "minimum": 0, "maximum": 100 } } } } } },
         "responses": {
-          "200": { "description": "Updated channel", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ChannelResult" } } } },
-          "400": { "$ref": "#/components/responses/BadRequest" },
-          "404": { "$ref": "#/components/responses/NotFound" }
+          "202": {
+            "$ref": "#/components/responses/ProposalAccepted"
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "403": {
+            "$ref": "#/components/responses/DspWriteDisabled"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          }
         }
       }
     },
@@ -244,12 +265,22 @@
       "post": {
         "tags": ["mics"],
         "operationId": "setMicProfile",
-        "summary": "Assign an input profile to a microphone (direct write, see known gap)",
+        "summary": "Propose an input profile for a microphone (zone pa)",
         "parameters": [{ "$ref": "#/components/parameters/MicId" }],
         "requestBody": { "required": true, "content": { "application/json": { "schema": { "type": "object", "required": ["profile"], "properties": { "profile": { "$ref": "#/components/schemas/InputProfileId" } } } } } },
         "responses": {
-          "200": { "description": "Updated channel", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ChannelResult" } } } },
-          "400": { "$ref": "#/components/responses/BadRequest" }
+          "202": {
+            "$ref": "#/components/responses/ProposalAccepted"
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "403": {
+            "$ref": "#/components/responses/DspWriteDisabled"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          }
         }
       }
     },
@@ -278,7 +309,7 @@
       "post": {
         "tags": ["mics"],
         "operationId": "setMicAgc",
-        "summary": "Change AGC settings (agc-pi runs a 100 ms loop; direct write, see known gap)",
+        "summary": "Change AGC settings (local configuration, nothing is sent; the agc-pi loop still writes directly until the AGC gate lands)",
         "parameters": [{ "$ref": "#/components/parameters/MicId" }],
         "requestBody": { "required": true, "content": { "application/json": { "schema": { "$ref": "#/components/schemas/AgcConfigPatch" } } } },
         "responses": {
@@ -323,7 +354,7 @@
       "post": {
         "tags": ["mics"],
         "operationId": "setMicEq",
-        "summary": "Change EQ of a microphone (direct write, see known gap)",
+        "summary": "Change EQ of a microphone (local configuration, nothing is sent)",
         "parameters": [{ "$ref": "#/components/parameters/MicId" }],
         "requestBody": { "required": true, "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ChannelEqPatch" } } } },
         "responses": {
@@ -371,11 +402,18 @@
       "post": {
         "tags": ["mics"],
         "operationId": "muteGroup",
-        "summary": "Mute a mic group (direct write, see known gap)",
+        "summary": "Propose muting a mic group (zone pa)",
         "parameters": [{ "$ref": "#/components/parameters/Group" }],
         "responses": {
-          "200": { "description": "Muted", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/GroupResult" } } } },
-          "400": { "$ref": "#/components/responses/BadRequest" }
+          "202": {
+            "$ref": "#/components/responses/ProposalAccepted"
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "403": {
+            "$ref": "#/components/responses/DspWriteDisabled"
+          }
         }
       }
     },
@@ -383,11 +421,18 @@
       "post": {
         "tags": ["mics"],
         "operationId": "unmuteGroup",
-        "summary": "Unmute a mic group (direct write, see known gap)",
+        "summary": "Propose unmuting a mic group (zone pa)",
         "parameters": [{ "$ref": "#/components/parameters/Group" }],
         "responses": {
-          "200": { "description": "Unmuted", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/GroupResult" } } } },
-          "400": { "$ref": "#/components/responses/BadRequest" }
+          "202": {
+            "$ref": "#/components/responses/ProposalAccepted"
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "403": {
+            "$ref": "#/components/responses/DspWriteDisabled"
+          }
         }
       }
     },
@@ -472,13 +517,23 @@
       "post": {
         "tags": ["mixes"],
         "operationId": "setMixMasterVolume",
-        "summary": "Set a mix master level (direct write, see known gap)",
+        "summary": "Propose a mix master level (zone by mix: sali pa, striimi stream, webradio radio)",
         "description": "For sali this moves the Mic Mixer main fader (Obj 260 param 20000), not the Saarnatuoli channel and not the final PA sum (P72).",
         "parameters": [{ "$ref": "#/components/parameters/MixId" }],
         "requestBody": { "required": true, "content": { "application/json": { "schema": { "type": "object", "required": ["volumePercent"], "properties": { "volumePercent": { "type": "number", "minimum": 0, "maximum": 100 } } } } } },
         "responses": {
-          "200": { "description": "Master", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/MixMasterResult" } } } },
-          "400": { "$ref": "#/components/responses/BadRequest" }
+          "202": {
+            "$ref": "#/components/responses/ProposalAccepted"
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "403": {
+            "$ref": "#/components/responses/DspWriteDisabled"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          }
         }
       }
     },
@@ -486,16 +541,32 @@
       "post": {
         "tags": ["mixes"],
         "operationId": "setMixMasterMute",
-        "summary": "Mute or unmute a mix master (direct write, see known gap)",
+        "summary": "Propose a mix master mute (zone by mix; striimi has no master mute, 409)",
         "description": "striimi has no master mute (the P71 router has no output mute): always 409 no_master_mute, nothing is sent.",
         "parameters": [{ "$ref": "#/components/parameters/MixId" }],
         "requestBody": { "required": true, "content": { "application/json": { "schema": { "type": "object", "required": ["muted"], "properties": { "muted": { "type": "boolean" } } } } } },
         "responses": {
-          "200": { "description": "Master", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/MixMasterResult" } } } },
-          "400": { "$ref": "#/components/responses/BadRequest" },
+          "202": {
+            "$ref": "#/components/responses/ProposalAccepted"
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "403": {
+            "$ref": "#/components/responses/DspWriteDisabled"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
           "409": {
             "description": "The mix has no master mute (error no_master_mute)",
-            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } }
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
           }
         }
       }
@@ -504,7 +575,7 @@
       "post": {
         "tags": ["mixes"],
         "operationId": "setMixChannel",
-        "summary": "Set a channel send in a mix (direct write, see known gap)",
+        "summary": "Propose a channel send in a mix (zone by mix)",
         "parameters": [{ "$ref": "#/components/parameters/MixId" }, { "$ref": "#/components/parameters/ChannelId" }],
         "requestBody": {
           "required": true,
@@ -521,24 +592,18 @@
           }
         },
         "responses": {
-          "200": {
-            "description": "Updated send",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "type": "object",
-                  "required": ["ok", "mixId", "channelId", "send"],
-                  "properties": {
-                    "ok": { "type": "boolean" },
-                    "mixId": { "type": "string" },
-                    "channelId": { "type": "string" },
-                    "send": { "$ref": "#/components/schemas/ChannelMixSend" }
-                  }
-                }
-              }
-            }
+          "202": {
+            "$ref": "#/components/responses/ProposalAccepted"
           },
-          "400": { "$ref": "#/components/responses/BadRequest" }
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "403": {
+            "$ref": "#/components/responses/DspWriteDisabled"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          }
         }
       }
     },
@@ -546,27 +611,21 @@
       "post": {
         "tags": ["mixes"],
         "operationId": "toggleMixChannel",
-        "summary": "Toggle a channel send in a mix (direct write, see known gap)",
+        "summary": "Propose toggling a channel send in a mix (zone by mix)",
         "parameters": [{ "$ref": "#/components/parameters/MixId" }, { "$ref": "#/components/parameters/ChannelId" }],
         "responses": {
-          "200": {
-            "description": "Updated send",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "type": "object",
-                  "required": ["ok", "mixId", "channelId", "send"],
-                  "properties": {
-                    "ok": { "type": "boolean" },
-                    "mixId": { "type": "string" },
-                    "channelId": { "type": "string" },
-                    "send": { "$ref": "#/components/schemas/ChannelMixSend" }
-                  }
-                }
-              }
-            }
+          "202": {
+            "$ref": "#/components/responses/ProposalAccepted"
           },
-          "400": { "$ref": "#/components/responses/BadRequest" }
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "403": {
+            "$ref": "#/components/responses/DspWriteDisabled"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          }
         }
       }
     },
@@ -647,6 +706,76 @@
         }
       }
     },
+  "/api/v1/dsp/gate": {
+    "get": {
+      "tags": [
+        "dsp-write"
+      ],
+      "operationId": "getDspGate",
+      "summary": "Write gate state (hard, soft, effective)",
+      "description": "hard is PISOUND_DSP_WRITE (env). soft starts off at every start-up and is set here. effective is confirm only when both are confirm.",
+      "responses": {
+        "200": {
+          "description": "Gate state",
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/WriteGate"
+              }
+            }
+          }
+        }
+      }
+    },
+    "put": {
+      "tags": [
+        "dsp-write"
+      ],
+      "operationId": "setDspGate",
+      "summary": "Set the soft layer of the write gate",
+      "description": "Turning soft on only allows proposals; each write still needs its confirmations. Setting confirm while hard is off is refused with 409 hard_gate_off.",
+      "requestBody": {
+        "required": true,
+        "content": {
+          "application/json": {
+            "schema": {
+              "type": "object",
+              "required": [
+                "mode"
+              ],
+              "properties": {
+                "mode": {
+                  "type": "string",
+                  "enum": [
+                    "off",
+                    "confirm"
+                  ]
+                }
+              }
+            }
+          }
+        }
+      },
+      "responses": {
+        "200": {
+          "description": "Gate state after the change",
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/WriteGate"
+              }
+            }
+          }
+        },
+        "400": {
+          "$ref": "#/components/responses/BadRequest"
+        },
+        "409": {
+          "$ref": "#/components/responses/HardGateOff"
+        }
+      }
+    }
+  },
     "/api/v1/dsp/changes": {
       "get": {
         "tags": ["dsp-write"],
@@ -788,6 +917,16 @@
       "ChannelId": { "name": "channelId", "in": "path", "required": true, "schema": { "type": "string" }, "description": "Channel id, e.g. kapula1, madonna3, wired4." }
     },
     "responses": {
+      "HardGateOff": {
+        "description": "hard_gate_off: PISOUND_DSP_WRITE is off, so the soft gate cannot be set to confirm.",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Error"
+            }
+          }
+        }
+      },
       "BadRequest": {
         "description": "Bad request: missing or wrong field, unknown value or bad body",
         "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } }
@@ -801,11 +940,46 @@
         "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ProposalAccepted" } } }
       },
       "DspWriteDisabled": {
-        "description": "PISOUND_DSP_WRITE is off (error dsp_write_disabled). Nothing is proposed or sent.",
+        "description": "The write gate is off: hard PISOUND_DSP_WRITE or soft gate (PUT /api/v1/dsp/gate). Error dsp_write_disabled. Nothing is proposed, changed or sent.",
         "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } }
       }
     },
     "schemas": {
+      "WriteGate": {
+        "type": "object",
+        "description": "Both layers of the DSP write gate. effective is the stricter of the two.",
+        "required": [
+          "hard",
+          "soft",
+          "effective"
+        ],
+        "properties": {
+          "hard": {
+            "type": "string",
+            "enum": [
+              "off",
+              "confirm"
+            ],
+            "description": "PISOUND_DSP_WRITE (env). Fixed for the life of the process."
+          },
+          "soft": {
+            "type": "string",
+            "enum": [
+              "off",
+              "confirm"
+            ],
+            "description": "Runtime switch, GET/PUT /api/v1/dsp/gate. Starts off."
+          },
+          "effective": {
+            "type": "string",
+            "enum": [
+              "off",
+              "confirm"
+            ],
+            "description": "confirm only when hard and soft are both confirm."
+          }
+        }
+      },
       "Error": {
         "type": "object",
         "required": ["error"],
@@ -818,6 +992,9 @@
         "type": "object",
         "required": ["status", "service", "dsp", "mode", "soundweb", "telemetry", "activeMics", "timestamp"],
         "properties": {
+          "writeGate": {
+            "$ref": "#/components/schemas/WriteGate"
+          },
           "status": { "type": "string", "enum": ["ok", "degraded"] },
           "service": { "type": "string", "const": "pisound" },
           "dsp": { "type": "object", "required": ["status", "mode"], "properties": { "status": { "type": "string" }, "mode": { "type": "string" } }, "additionalProperties": true },
@@ -837,6 +1014,9 @@
         "type": "object",
         "description": "Snapshot from manager.getSnapshot(): channels, presets, profiles, AGC and DSP health.",
         "properties": {
+          "writeGate": {
+            "$ref": "#/components/schemas/WriteGate"
+          },
           "channels": { "type": "array", "items": { "$ref": "#/components/schemas/Channel" } }
         },
         "additionalProperties": true
@@ -1140,7 +1320,7 @@
         "type": "object",
         "required": ["kind", "label", "zone"],
         "properties": {
-          "kind": { "type": "string", "enum": ["point", "preset", "reset"] },
+          "kind": { "type": "string", "enum": ["point", "preset", "reset", "action"] },
           "label": { "type": "string" },
           "zone": { "$ref": "#/components/schemas/DspZone" },
           "pointId": { "type": "string" },
@@ -1265,6 +1445,9 @@
         "type": "object",
         "required": ["mode", "changes", "audit"],
         "properties": {
+          "writeGate": {
+            "$ref": "#/components/schemas/WriteGate"
+          },
           "mode": { "type": "string", "enum": ["off", "confirm"] },
           "changes": { "type": "array", "items": { "$ref": "#/components/schemas/DspProposal" }, "description": "Newest first." },
           "audit": { "type": "array", "items": { "$ref": "#/components/schemas/AuditEntry" }, "description": "Last 200 entries." }

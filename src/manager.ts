@@ -35,9 +35,16 @@ import {
 } from './protocol/london-di.js';
 import { SoundwebClient } from './soundweb/client.js';
 import { SoundwebSimulator } from './soundweb/simulator.js';
-import { DSP_OBJECTS, DSP_POINTS, findPoint, objectIdBytes } from './dsp/points.js';
+import { DSP_OBJECTS, DSP_POINTS, findPoint, objectIdBytes, type DspZone } from './dsp/points.js';
 import { DspValueCache } from './dsp/values.js';
-import { DspChangeGate, type DspProposal, type DspWriteMode, type DspPointValue } from './dsp/gate.js';
+import {
+  DspChangeGate,
+  type ChangeItem,
+  type DspProposal,
+  type DspWriteGateState,
+  type DspWriteMode,
+  type DspPointValue,
+} from './dsp/gate.js';
 
 /** Rate for the read-only DSP subscriptions (non-meter points), in ms. */
 const DSP_SUBSCRIBE_RATE_MS = 100;
@@ -49,6 +56,33 @@ function parsePositiveInt(raw: string | undefined, fallback: number): number {
   return Number.isInteger(n) && n > 0 ? n : fallback;
 }
 
+/**
+ * A problem with the input found before anything is proposed or changed.
+ * `code` is mapped to an HTTP status by the server: not_found 404, bad_value 400, no_master_mute 409.
+ */
+export class ManagerInputError extends Error {
+  public readonly code: 'not_found' | 'bad_value' | 'no_master_mute';
+
+  constructor(code: 'not_found' | 'bad_value' | 'no_master_mute', message: string) {
+    super(message);
+    this.name = 'ManagerInputError';
+    this.code = code;
+  }
+}
+
+const onOff = (on: boolean): string => (on ? 'on' : 'off');
+/** One decimal at most, no trailing zeros: 80 -> "80", 62.5 -> "62.5". */
+const fmtPercent = (n: number): string => String(Number(n.toFixed(1)));
+/** Short names used in restatements. Unknown (custom) mixes fall back to their configured name. */
+const MIX_SHORT_NAMES: Record<string, string> = { sali: 'Puhemikit', striimi: 'Striimi', webradio: 'Web Radio' };
+
+/** Zone of a mix: Sali (PA) is pa, Striimi is stream, Web Radio is radio. Custom mixes count as pa. */
+function zoneForMix(mixId: string): DspZone {
+  if (mixId === 'striimi') return 'stream';
+  if (mixId === 'webradio') return 'radio';
+  return 'pa';
+}
+
 export interface SoundManagerOptions {
   mode?: 'production' | 'simulation';
   host?: string;
@@ -57,8 +91,10 @@ export interface SoundManagerOptions {
   mixes?: AudioMixConfig[];
   initialPreset?: RoutingPresetKey;
   enableAutoPiLoop?: boolean;
-  /** Overrides PISOUND_DSP_WRITE for the DSP change gate. Default: from the environment (off). */
+  /** Hard layer of the DSP write gate. Overrides PISOUND_DSP_WRITE. Default: from the environment (off). */
   dspWriteMode?: DspWriteMode | undefined;
+  /** Soft layer of the DSP write gate (runtime). Default 'off' at every start-up. Ignored unless hard is 'confirm'. */
+  dspSoftMode?: DspWriteMode | undefined;
 }
 
 export class SoundManager extends EventEmitter {
@@ -149,8 +185,12 @@ export class SoundManager extends EventEmitter {
 
     this.dspGate = new DspChangeGate({
       mode: options.dspWriteMode,
+      softMode: options.dspSoftMode,
       send: (packet) => {
         this.soundweb.send(packet);
+      },
+      onChange: (state) => {
+        this.emit('gate_change', state);
       },
       getCurrent: (pointId) => this.getDspPointValue(pointId),
     });
@@ -656,6 +696,233 @@ export class SoundManager extends EventEmitter {
   /** The change gate for DSP writes. Every HTTP-initiated DSP write goes through it. */
   public getDspGate(): DspChangeGate {
     return this.dspGate;
+  }
+
+  /** Both layers of the write gate (hard, soft, effective). */
+  public getWriteGateState(): DspWriteGateState {
+    return this.dspGate.getState();
+  }
+
+  /** Soft layer switch of the write gate. Throws DspGateError hard_gate_off when hard is off. */
+  public setWriteGateSoft(mode: DspWriteMode): DspWriteGateState {
+    return this.dspGate.setSoft(mode);
+  }
+
+  private requireChannel(id: string): MicChannelState {
+    const channel = this.channels.get(id);
+    if (!channel) {
+      throw new ManagerInputError('not_found', `Microphone channel not found: ${id}`);
+    }
+    return channel;
+  }
+
+  private requireMix(mixId: string): { config: AudioMixConfig; master: MixMasterState } {
+    const config = this.mixConfigs.get(mixId);
+    const master = this.mixMasterStates.get(mixId);
+    if (!config || !master) {
+      throw new ManagerInputError('not_found', `Unknown mix: ${mixId}`);
+    }
+    return { config, master };
+  }
+
+  private requireVolume(value: unknown): number {
+    if (typeof value !== 'number' || !Number.isFinite(value) || value < 0 || value > 100) {
+      throw new ManagerInputError('bad_value', 'volumePercent must be a number between 0 and 100');
+    }
+    return value;
+  }
+
+  private mixLabel(config: AudioMixConfig): string {
+    return MIX_SHORT_NAMES[config.id] ?? config.name;
+  }
+
+  private proposeAction(item: { label: string; zone: DspZone; restatement: string; apply: () => void }): DspProposal {
+    const change: ChangeItem = { kind: 'action', ...item };
+    return this.dspGate.propose([change]);
+  }
+
+  private matchesGroup(ch: MicChannelState, group: MicGroup | 'wireless' | 'all'): boolean {
+    if (group === 'all') return true;
+    if (group === 'wireless') return ch.isWireless;
+    return ch.group === group;
+  }
+
+  /** Mics that solo of `target` would mute (same rule as soloMic). */
+  private soloMuteTargets(target: MicChannelState): MicChannelState[] {
+    return Array.from(this.channels.values()).filter((ch) => {
+      const shouldMute = target.isWireless ? ch.isWireless && ch.id !== target.id : ch.group === target.group && ch.id !== target.id;
+      return shouldMute && ch.isOn;
+    });
+  }
+
+  // ---- Proposers for the older direct writes. Each validates first, then proposes through the gate.
+  // Nothing changes and nothing is sent until the gate's final confirmation runs the apply callback.
+
+  /** Proposes mic on/off (zone pa). Applied by setMicState. */
+  public proposeMicState(id: string, isOn: boolean): DspProposal {
+    const channel = this.requireChannel(id);
+    return this.proposeAction({
+      label: `Mic ${channel.name}`,
+      zone: 'pa',
+      restatement: `Mic ${channel.name}: ${onOff(channel.isOn)} → ${onOff(isOn)}`,
+      apply: () => {
+        this.setMicState(id, isOn);
+      },
+    });
+  }
+
+  /** Proposes the opposite of the mic's current state, as an absolute on/off (zone pa). */
+  public proposeMicToggle(id: string): DspProposal {
+    const channel = this.requireChannel(id);
+    return this.proposeMicState(id, !channel.isOn);
+  }
+
+  /** Proposes solo of a mic (zone pa). Applied by soloMic; the restatement names the mics that get muted. */
+  public proposeSoloMic(id: string): DspProposal {
+    const target = this.requireChannel(id);
+    const muted = this.soloMuteTargets(target).map((c) => c.name);
+    const muting = muted.length > 0 ? `, muting ${muted.join(', ')}` : '';
+    return this.proposeAction({
+      label: `Mic ${target.name}`,
+      zone: 'pa',
+      restatement: `Mic ${target.name}: ${onOff(target.isOn)} → on (solo${muting})`,
+      apply: () => {
+        this.soloMic(id);
+      },
+    });
+  }
+
+  /** Proposes a mic fader value (zone pa). Applied by setMicVolume. */
+  public proposeMicVolume(id: string, volumePercent: number): DspProposal {
+    const channel = this.requireChannel(id);
+    const value = this.requireVolume(volumePercent);
+    return this.proposeAction({
+      label: `Mic ${channel.name}`,
+      zone: 'pa',
+      restatement: `Mic ${channel.name}: ${fmtPercent(channel.volumePercent)}% → ${fmtPercent(value)}%`,
+      apply: () => {
+        this.setMicVolume(id, value);
+      },
+    });
+  }
+
+  /** Proposes an input profile (zone pa). Applied by setChannelProfile. */
+  public proposeMicProfile(id: string, profileId: InputProfileId): DspProposal {
+    const channel = this.requireChannel(id);
+    if (!Object.prototype.hasOwnProperty.call(INPUT_PROFILES, profileId)) {
+      throw new ManagerInputError('bad_value', `Unknown input profile: ${profileId}`);
+    }
+    const profile = INPUT_PROFILES[profileId];
+    return this.proposeAction({
+      label: `Mic ${channel.name}`,
+      zone: 'pa',
+      restatement: `Mic ${channel.name}: profile ${channel.profile} → ${profileId}, fader ${fmtPercent(channel.volumePercent)}% → ${fmtPercent(profile.defaultVolume)}%`,
+      apply: () => {
+        this.setChannelProfile(id, profileId);
+      },
+    });
+  }
+
+  /** Proposes mute (or unmute) of a group (zone pa). Applied by muteGroup / unmuteGroup. */
+  public proposeGroupMute(group: MicGroup | 'wireless' | 'all', muted: boolean): DspProposal {
+    const affected = Array.from(this.channels.values())
+      .filter((ch) => this.matchesGroup(ch, group) && (muted ? ch.isOn : !ch.isOn))
+      .map((ch) => ch.name);
+    const change =
+      affected.length > 0
+        ? `${muted ? 'mute' : 'unmute'} ${affected.join(', ')}`
+        : `no mic changes (already ${muted ? 'muted' : 'open'})`;
+    return this.proposeAction({
+      label: `Group ${group}`,
+      zone: 'pa',
+      restatement: `Group ${group}: ${change}`,
+      apply: () => {
+        if (muted) this.muteGroup(group);
+        else this.unmuteGroup(group);
+      },
+    });
+  }
+
+  /** Proposes a mix master fader value. Zone from the mix (sali pa, striimi stream, webradio radio). */
+  public proposeMixMasterVolume(mixId: string, volumePercent: number): DspProposal {
+    const { config, master } = this.requireMix(mixId);
+    const value = Math.max(0, Math.min(100, Math.round(this.requireVolume(volumePercent))));
+    return this.proposeAction({
+      label: `Mix ${this.mixLabel(config)} master`,
+      zone: zoneForMix(mixId),
+      restatement: `Mix ${this.mixLabel(config)} master: ${fmtPercent(master.volumePercent)}% → ${value}%`,
+      apply: () => {
+        this.setMixMasterVolume(mixId, value);
+      },
+    });
+  }
+
+  /** Proposes a mix master mute. Mixes without a master mute (striimi) are refused as no_master_mute. */
+  public proposeMixMasterMute(mixId: string, muted: boolean): DspProposal {
+    const { config, master } = this.requireMix(mixId);
+    if (config.masterMuteParamId === undefined) {
+      throw new ManagerInputError('no_master_mute', 'no_master_mute');
+    }
+    return this.proposeAction({
+      label: `Mix ${this.mixLabel(config)} master`,
+      zone: zoneForMix(mixId),
+      restatement: `Mix ${this.mixLabel(config)} master: ${master.isMuted ? 'muted' : 'unmuted'} → ${muted ? 'muted' : 'unmuted'}`,
+      apply: () => {
+        this.setMixMasterMute(mixId, muted);
+      },
+    });
+  }
+
+  /** Proposes a channel send in a mix: enabled (routed on/off) and/or volumePercent. Applied by setMixChannel. */
+  public proposeMixChannel(
+    mixId: string,
+    channelId: string,
+    patch: { enabled?: unknown; volumePercent?: unknown }
+  ): DspProposal {
+    const { config } = this.requireMix(mixId);
+    const channel = this.requireChannel(channelId);
+    if (patch.enabled === undefined && patch.volumePercent === undefined) {
+      throw new ManagerInputError('bad_value', 'give enabled and/or volumePercent');
+    }
+    if (patch.enabled !== undefined && typeof patch.enabled !== 'boolean') {
+      throw new ManagerInputError('bad_value', "Field 'enabled' must be a boolean");
+    }
+    if (patch.volumePercent !== undefined && config.controlType === 'toggle') {
+      throw new ManagerInputError(
+        'bad_value',
+        `Mix '${mixId}' (${config.name}) is a toggle mix (on/off routing only); per-channel gain faders are not supported.`
+      );
+    }
+
+    const current = channel.mixes[mixId] || { enabled: config.defaultEnabled, volumePercent: 75 };
+    const next: { enabled?: boolean; volumePercent?: number } = {};
+    const parts: string[] = [];
+    if (patch.enabled !== undefined) {
+      next.enabled = patch.enabled as boolean;
+      parts.push(`routed ${onOff(current.enabled)} → ${onOff(next.enabled)}`);
+    }
+    if (patch.volumePercent !== undefined) {
+      next.volumePercent = this.requireVolume(patch.volumePercent);
+      parts.push(`gain ${fmtPercent(current.volumePercent)}% → ${fmtPercent(next.volumePercent)}%`);
+    }
+
+    return this.proposeAction({
+      label: `Mix ${this.mixLabel(config)}, Mic ${channel.name}`,
+      zone: zoneForMix(mixId),
+      restatement: `Mix ${this.mixLabel(config)}, Mic ${channel.name}: ${parts.join(', ')}`,
+      apply: () => {
+        this.setMixChannel(mixId, channelId, next);
+      },
+    });
+  }
+
+  /** Proposes the opposite of the current routing of a mic in a mix, as an absolute on/off. */
+  public proposeMixChannelToggle(mixId: string, channelId: string): DspProposal {
+    const channel = this.requireChannel(channelId);
+    this.requireMix(mixId);
+    const current = channel.mixes[mixId];
+    const newEnabled = current ? !current.enabled : true;
+    return this.proposeMixChannel(mixId, channelId, { enabled: newEnabled });
   }
 
   /** Current decoded value of a catalog point from the subscription cache, if known. */

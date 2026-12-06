@@ -2,8 +2,8 @@ import { readFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import fastify, { type FastifyInstance, type FastifyReply } from 'fastify';
-import { SoundManager } from './manager.js';
-import { DspGateError, type ChangeItem, type DspGateErrorCode } from './dsp/gate.js';
+import { ManagerInputError, SoundManager } from './manager.js';
+import { DspGateError, type ChangeItem, type DspGateErrorCode, type DspProposal } from './dsp/gate.js';
 import type { DspZone } from './dsp/points.js';
 import {
   DspSetError,
@@ -76,6 +76,7 @@ const GATE_HTTP_STATUS: Record<DspGateErrorCode, number> = {
   wrong_step: 409,
   hash_mismatch: 409,
   already_applied: 409,
+  hard_gate_off: 409,
   send_failed: 500,
 };
 
@@ -85,6 +86,12 @@ function replyGateError(reply: FastifyReply, err: unknown) {
   }
   if (err instanceof DspSetError) {
     return reply.status(400).send({ error: err.code, message: err.message });
+  }
+  if (err instanceof ManagerInputError) {
+    if (err.code === 'no_master_mute') {
+      return reply.status(409).send({ error: 'no_master_mute' });
+    }
+    return reply.status(err.code === 'not_found' ? 404 : 400).send({ error: err.code, message: err.message });
   }
   const message = err instanceof Error ? err.message : String(err);
   return reply.status(400).send({ error: message });
@@ -154,6 +161,7 @@ export function createServer(options: ServerOptions = {}): {
         wired: manager.getActiveWiredCount(),
         total: manager.getAllChannels().filter((c) => c.isOn).length,
       },
+      writeGate: manager.getWriteGateState(),
       timestamp: new Date().toISOString(),
     };
   });
@@ -184,7 +192,7 @@ export function createServer(options: ServerOptions = {}): {
 
   // 2. Full system status snapshot
   app.get('/api/v1/status', async () => {
-    return manager.getSnapshot();
+    return { ...manager.getSnapshot(), writeGate: manager.getWriteGateState() };
   });
 
   // 3. List available input profiles
@@ -214,68 +222,38 @@ export function createServer(options: ServerOptions = {}): {
     return ch;
   });
 
-  // 6. Set mic state (ON / OFF)
+  // 6. Propose mic state (ON / OFF), zone pa. Applied only after confirmation through the DSP gate.
   app.post<{ Params: { id: string }; Body: { on: boolean } }>('/api/v1/mics/:id/state', async (req, reply) => {
     if (typeof req.body?.on !== 'boolean') {
       return reply.status(400).send({ error: "Missing boolean field 'on'" });
     }
-    try {
-      const updated = manager.setMicState(req.params.id, req.body.on);
-      return { ok: true, channel: updated };
-    } catch (err: unknown) {
-      const message = err instanceof Error ? err.message : String(err);
-      return reply.status(404).send({ error: message });
-    }
+    return sendProposal(reply, () => manager.proposeMicState(req.params.id, req.body.on));
   });
 
-  // 7. Toggle mic state
-  app.post<{ Params: { id: string } }>('/api/v1/mics/:id/toggle', async (req, reply) => {
-    try {
-      const updated = manager.toggleMic(req.params.id);
-      return { ok: true, channel: updated };
-    } catch (err: unknown) {
-      const message = err instanceof Error ? err.message : String(err);
-      return reply.status(404).send({ error: message });
-    }
-  });
+  // 7. Propose toggle of mic state (zone pa)
+  app.post<{ Params: { id: string } }>('/api/v1/mics/:id/toggle', async (req, reply) =>
+    sendProposal(reply, () => manager.proposeMicToggle(req.params.id))
+  );
 
-  // 8. Solo mic
-  app.post<{ Params: { id: string } }>('/api/v1/mics/:id/solo', async (req, reply) => {
-    try {
-      const updated = manager.soloMic(req.params.id);
-      return { ok: true, solo: updated.id, channel: updated };
-    } catch (err: unknown) {
-      const message = err instanceof Error ? err.message : String(err);
-      return reply.status(404).send({ error: message });
-    }
-  });
+  // 8. Propose solo mic (zone pa)
+  app.post<{ Params: { id: string } }>('/api/v1/mics/:id/solo', async (req, reply) =>
+    sendProposal(reply, () => manager.proposeSoloMic(req.params.id))
+  );
 
-  // 9. Set mic volume (fader)
+  // 9. Propose mic volume (fader), zone pa
   app.post<{ Params: { id: string }; Body: { volumePercent: number } }>('/api/v1/mics/:id/volume', async (req, reply) => {
     if (typeof req.body?.volumePercent !== 'number') {
       return reply.status(400).send({ error: "Missing numeric field 'volumePercent'" });
     }
-    try {
-      const updated = manager.setMicVolume(req.params.id, req.body.volumePercent);
-      return { ok: true, channel: updated };
-    } catch (err: unknown) {
-      const message = err instanceof Error ? err.message : String(err);
-      return reply.status(404).send({ error: message });
-    }
+    return sendProposal(reply, () => manager.proposeMicVolume(req.params.id, req.body.volumePercent));
   });
 
-  // 10. Assign input profile to mic (e.g. speech, vocal, guitar, piano, choir, organ, drums)
+  // 10. Propose input profile for a mic (e.g. speech, vocal, guitar, piano, choir, organ, drums), zone pa
   app.post<{ Params: { id: string }; Body: { profile: InputProfileId } }>('/api/v1/mics/:id/profile', async (req, reply) => {
     if (!req.body?.profile) {
       return reply.status(400).send({ error: "Missing string field 'profile'" });
     }
-    try {
-      const updated = manager.setChannelProfile(req.params.id, req.body.profile);
-      return { ok: true, channel: updated };
-    } catch (err: unknown) {
-      const message = err instanceof Error ? err.message : String(err);
-      return reply.status(400).send({ error: message });
-    }
+    return sendProposal(reply, () => manager.proposeMicProfile(req.params.id, req.body.profile));
   });
 
   // 11. Get & Set AGC settings for a mic
@@ -321,24 +299,22 @@ export function createServer(options: ServerOptions = {}): {
     return { ok: true, id: req.params.id, peakDbfs: req.body.peakDbfs };
   });
 
-  // 14. Bulk mute group
+  // 14. Propose bulk mute of a group (zone pa)
   app.post<{ Params: { group: string } }>('/api/v1/groups/:group/mute-all', async (req, reply) => {
     const validGroups = ['handheld', 'madonna', 'wired', 'wireless', 'all'];
     if (!validGroups.includes(req.params.group)) {
       return reply.status(400).send({ error: `Invalid group '${req.params.group}'. Valid: ${validGroups.join(', ')}` });
     }
-    manager.muteGroup(req.params.group as MicGroup | 'wireless' | 'all');
-    return { ok: true, group: req.params.group, action: 'muted_all' };
+    return sendProposal(reply, () => manager.proposeGroupMute(req.params.group as MicGroup | 'wireless' | 'all', true));
   });
 
-  // 15. Bulk unmute group
+  // 15. Propose bulk unmute of a group (zone pa)
   app.post<{ Params: { group: string } }>('/api/v1/groups/:group/unmute-all', async (req, reply) => {
     const validGroups = ['handheld', 'madonna', 'wired', 'wireless', 'all'];
     if (!validGroups.includes(req.params.group)) {
       return reply.status(400).send({ error: `Invalid group '${req.params.group}'. Valid: ${validGroups.join(', ')}` });
     }
-    manager.unmuteGroup(req.params.group as MicGroup | 'wireless' | 'all');
-    return { ok: true, group: req.params.group, action: 'unmuted_all' };
+    return sendProposal(reply, () => manager.proposeGroupMute(req.params.group as MicGroup | 'wireless' | 'all', false));
   });
 
   // 16. Propose a preset recall (zone pa). Applied only after confirmation through the DSP gate.
@@ -390,6 +366,16 @@ export function createServer(options: ServerOptions = {}): {
 
   // 17b2. DSP set API. Every route below only PROPOSES a change (202). Nothing is sent from here:
   // packets go out only from the gate's final confirmation (POST /api/v1/dsp/changes/:id/confirm).
+  /** Replies 202 with the proposal. Nothing is sent from a proposal; gate errors map to their status. */
+  const sendProposal = (reply: FastifyReply, build: () => DspProposal) => {
+    try {
+      const proposal = build();
+      return reply.status(202).send({ ok: true, status: 'pending', proposal });
+    } catch (err: unknown) {
+      return replyGateError(reply, err);
+    }
+  };
+
   const proposeDsp = (reply: FastifyReply, build: () => ChangeItem[]) => {
     try {
       const proposal = manager.getDspGate().propose(build());
@@ -418,7 +404,22 @@ export function createServer(options: ServerOptions = {}): {
   // 17c. DSP change gate: proposals (newest first) and audit log.
   app.get('/api/v1/dsp/changes', async () => {
     const gate = manager.getDspGate();
-    return { mode: gate.getMode(), changes: gate.list(), audit: gate.audit() };
+    return { mode: gate.getMode(), writeGate: gate.getState(), changes: gate.list(), audit: gate.audit() };
+  });
+
+  // 17c2. Soft layer of the general write gate. Hard layer is PISOUND_DSP_WRITE (env, not changeable here).
+  app.get('/api/v1/dsp/gate', async () => manager.getWriteGateState());
+
+  app.put<{ Body: { mode?: unknown } }>('/api/v1/dsp/gate', async (req, reply) => {
+    const mode = req.body?.mode;
+    if (mode !== 'off' && mode !== 'confirm') {
+      return reply.status(400).send({ error: 'bad_mode', message: "Field 'mode' must be 'off' or 'confirm'" });
+    }
+    try {
+      return manager.setWriteGateSoft(mode);
+    } catch (err: unknown) {
+      return replyGateError(reply, err);
+    }
   });
 
   // 17d. DSP read API. GET only: these read the value cache and the catalog and never send to the DSP.
@@ -465,69 +466,41 @@ export function createServer(options: ServerOptions = {}): {
     }
   });
 
-  // 19. Set mix master volume
+  // 19. Propose mix master volume. Zone: sali pa, striimi stream, webradio radio.
   app.post<{ Params: { mixId: string }; Body: { volumePercent: number } }>(
     '/api/v1/mixes/:mixId/master/volume',
     async (req, reply) => {
       if (typeof req.body?.volumePercent !== 'number') {
         return reply.status(400).send({ error: "Missing numeric field 'volumePercent'" });
       }
-      try {
-        const state = manager.setMixMasterVolume(req.params.mixId, req.body.volumePercent);
-        return { ok: true, mixId: req.params.mixId, master: state };
-      } catch (err: unknown) {
-        const message = err instanceof Error ? err.message : String(err);
-        return reply.status(400).send({ error: message });
-      }
+      return sendProposal(reply, () => manager.proposeMixMasterVolume(req.params.mixId, req.body.volumePercent));
     }
   );
 
-  // 20. Set mix master mute
+  // 20. Propose mix master mute. Striimi has no master mute: 409 no_master_mute, nothing proposed.
   app.post<{ Params: { mixId: string }; Body: { muted: boolean } }>(
     '/api/v1/mixes/:mixId/master/mute',
     async (req, reply) => {
       if (typeof req.body?.muted !== 'boolean') {
         return reply.status(400).send({ error: "Missing boolean field 'muted'" });
       }
-      try {
-        const state = manager.setMixMasterMute(req.params.mixId, req.body.muted);
-        return { ok: true, mixId: req.params.mixId, master: state };
-      } catch (err: unknown) {
-        if ((err as { code?: string })?.code === 'no_master_mute') {
-          return reply.status(409).send({ error: 'no_master_mute' });
-        }
-        const message = err instanceof Error ? err.message : String(err);
-        return reply.status(400).send({ error: message });
-      }
+      return sendProposal(reply, () => manager.proposeMixMasterMute(req.params.mixId, req.body.muted));
     }
   );
 
-  // 21. Set channel send routing in mix (enabled on/off, volumePercent)
+  // 21. Propose channel send routing in a mix (enabled on/off, volumePercent)
   app.post<{
     Params: { mixId: string; channelId: string };
     Body: { enabled?: boolean; volumePercent?: number };
-  }>('/api/v1/mixes/:mixId/channels/:channelId', async (req, reply) => {
-    try {
-      const send = manager.setMixChannel(req.params.mixId, req.params.channelId, req.body || {});
-      return { ok: true, mixId: req.params.mixId, channelId: req.params.channelId, send };
-    } catch (err: unknown) {
-      const message = err instanceof Error ? err.message : String(err);
-      return reply.status(400).send({ error: message });
-    }
-  });
+  }>('/api/v1/mixes/:mixId/channels/:channelId', async (req, reply) =>
+    sendProposal(reply, () => manager.proposeMixChannel(req.params.mixId, req.params.channelId, req.body || {}))
+  );
 
-  // 22. Toggle channel routing in mix
+  // 22. Propose toggle of channel routing in a mix
   app.post<{ Params: { mixId: string; channelId: string } }>(
     '/api/v1/mixes/:mixId/channels/:channelId/toggle',
-    async (req, reply) => {
-      try {
-        const send = manager.toggleMixChannel(req.params.mixId, req.params.channelId);
-        return { ok: true, mixId: req.params.mixId, channelId: req.params.channelId, send };
-      } catch (err: unknown) {
-        const message = err instanceof Error ? err.message : String(err);
-        return reply.status(400).send({ error: message });
-      }
-    }
+    async (req, reply) =>
+      sendProposal(reply, () => manager.proposeMixChannelToggle(req.params.mixId, req.params.channelId))
   );
 
   // 23. Server-Sent Events (SSE) stream for live updates
@@ -565,12 +538,17 @@ export function createServer(options: ServerOptions = {}): {
       reply.raw.write(`event: dsp_value\ndata: ${JSON.stringify(value)}\n\n`);
     };
 
+    const onGateChange = (state: unknown) => {
+      reply.raw.write(`event: gate_change\ndata: ${JSON.stringify(state)}\n\n`);
+    };
+
     manager.on('mic_change', onMicChange);
     manager.on('preset_change', onPresetChange);
     manager.on('bulk_change', onBulkChange);
     manager.on('mix_master_change', onMixMasterChange);
     manager.on('mix_channel_change', onMixChannelChange);
     manager.on('dsp_value', onDspValue);
+    manager.on('gate_change', onGateChange);
 
     req.raw.on('close', () => {
       manager.off('mic_change', onMicChange);
@@ -579,6 +557,7 @@ export function createServer(options: ServerOptions = {}): {
       manager.off('mix_master_change', onMixMasterChange);
       manager.off('mix_channel_change', onMixChannelChange);
       manager.off('dsp_value', onDspValue);
+      manager.off('gate_change', onGateChange);
     });
   });
 

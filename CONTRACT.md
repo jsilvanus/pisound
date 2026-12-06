@@ -73,7 +73,9 @@ Every microphone channel has an assigned **Input Profile**:
 Read views come from the DSP value cache (subscriptions only, nothing is sent). Writes are proposed and then confirmed through the DSP change gate (`src/dsp/gate.ts`). A proposal route never sends.
 
 ### Environment variables
-* `PISOUND_DSP_WRITE`: `off` (default) or `confirm`. `off` refuses every proposal with 403 `dsp_write_disabled`. Any value other than `confirm` counts as `off`.
+* `PISOUND_DSP_WRITE`: hard layer of the write gate, `off` (default) or `confirm`. Any value other than `confirm` counts as `off`.
+* Soft layer (runtime, not an env var): `GET /api/v1/dsp/gate` returns `{hard, soft, effective}`; `PUT /api/v1/dsp/gate` with `{"mode":"off"|"confirm"}` sets it. Soft starts `off` at every start-up and is never `confirm` while hard is `off` (409 `hard_gate_off`). Effective is `confirm` only when both layers are `confirm`. The state is also in `GET /health` and `GET /api/v1/status` (`writeGate`), and the SSE event `gate_change` is sent when soft changes.
+* While the effective mode is `off`, every proposal (including the older mic and mix routes below) is refused with 403 `dsp_write_disabled`, and no state changes and nothing is sent.
 * `PISOUND_DSP_READ`: default `1`. `0` disables the read-only subscriptions.
 * `PISOUND_DSP_METERS`: off by default. `1` subscribes to the meter points.
 * `PISOUND_DSP_METER_MS`: default `500`. Meter subscription rate in ms.
@@ -89,8 +91,16 @@ Read views come from the DSP value cache (subscriptions only, nothing is sent). 
 ### Routes
 * Read: `GET /api/v1/dsp/points` (optional `?zone=` and `?writable=`), `GET /api/v1/dsp/values`, `GET /api/v1/dsp/router`, `GET /api/v1/dsp/outputs`, `GET /api/v1/dsp/sakasti`, `GET /api/v1/dsp/inputs/video`.
 * Propose (202): `POST /api/v1/dsp/changes` `{"changes":[{"point","value"}]}`, `POST /api/v1/dsp/sakasti` `{gainDb?, muted?, hpf?, eq?}`, `POST /api/v1/dsp/router/:in/:out` `{on?, gainDb?}`, `POST /api/v1/dsp/inputs/video` `{left?, right?}`. Presets and reset (`POST /api/v1/presets/:preset`, `POST /api/v1/reset`) are proposed the same way, zone `pa`.
+* Older mic and mix writes, also proposed (202) through the gate. Nothing is applied until the confirmations:
+  * Mics (zone `pa`): `POST /api/v1/mics/:id/state` `{on}`, `/toggle`, `/solo`, `/volume` `{volumePercent}`, `/profile` `{profile}`.
+  * Groups (zone `pa`): `POST /api/v1/groups/:group/mute-all` and `/unmute-all`.
+  * Mixes: `POST /api/v1/mixes/:mixId/master/volume` `{volumePercent}` and `/master/mute` `{muted}`; `POST /api/v1/mixes/:mixId/channels/:channelId` `{enabled?, volumePercent?}` and `/toggle`. Zone by mix: `sali` `pa`, `striimi` `stream`, `webradio` `radio`.
+  * Validation first: 404 `not_found` (unknown mic, mix or channel), 400 `bad_value`, 409 `{"error":"no_master_mute"}` (striimi master mute). Nothing is proposed on these.
+  * Not gated (send nothing to the DSP): `GET` routes, `POST /api/v1/mics/:id/meter`, `/agc` and `/eq` configuration.
+* picontrol calls `/api/v1/mixes/*` and the mic routes through pigateway. Those routes now answer 202 with a proposal (both layers open) or 403 `dsp_write_disabled` (gate off), so picontrol must show the proposal and send the confirm calls. This service exposes mic routes `state`, `toggle`, `solo`, `volume` and `profile`; it has no `/gain` or `/mute` mic route, so picontrol's paths need checking against these.
 * Confirm and audit: `POST /api/v1/dsp/changes/:id/confirm` `{"step", "restatementHash"?}`, `GET /api/v1/dsp/changes`.
-* Errors: 403 `dsp_write_disabled`, 404 `unknown_point` or `unknown_change`, 409 `wrong_step` or `hash_mismatch` or `already_applied`, 410 `expired`, 500 `send_failed`. Request shape errors are 400.
+* Soft layer: `GET /api/v1/dsp/gate`, `PUT /api/v1/dsp/gate` `{"mode"}`.
+* Errors: 403 `dsp_write_disabled`, 404 `unknown_point`, `unknown_change`, `not_found`, 409 `wrong_step` or `hash_mismatch` or `already_applied` or `hard_gate_off`, 410 `expired`, 500 `send_failed`. Request shape errors are 400 (`bad_value` included).
 * OpenAPI 3.1 document: `GET /api/v1/openapi.json` (source `docs/openapi.json`). Point table: `docs/dsp-points.md` (`pnpm docs:points`).
 
 ### Confirmation flow
@@ -105,4 +115,4 @@ Read views come from the DSP value cache (subscriptions only, nothing is sent). 
 * Anything that can reach the PA (zone `pa`: PA changes, presets, reset) needs double confirmation with the restatement hash.
 * Sali mix relabel: the `sali` mix is "Puhemikit (Mic Mixer, ei Sali-pääsumma)" and its master is the Mic Mixer main fader (Obj 260 param 20000/20001). See section 4.
 
-> **Known gap:** the older mic and mix endpoints (`/api/v1/mics/*` state, toggle, solo, volume, profile; `/api/v1/groups/*` mute-all and unmute-all; `/api/v1/mixes/*` master and channel; and the AGC `agc-pi` loop) still write to the DSP directly. They are NOT behind `PISOUND_DSP_WRITE`. Moving them through the gate is future work.
+> **Known gap:** the AGC `agc-pi` loop (100 ms fader rider) still writes to the DSP directly. It is not behind the general write gate yet; it gets its own AGC gate (`PISOUND_AGC_WRITE`, pending). The older mic and mix endpoints are gated as described above.

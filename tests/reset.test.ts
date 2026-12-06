@@ -73,7 +73,7 @@ test('POST /api/v1/reset is refused with 403 while the DSP gate is off', async (
 });
 
 test('POST /api/v1/reset returns a pending proposal (202) when the gate is in confirm mode', async () => {
-  const manager = new SoundManager({ mode: 'simulation', dspWriteMode: 'confirm' });
+  const manager = new SoundManager({ mode: 'simulation', dspWriteMode: 'confirm', dspSoftMode: 'confirm' });
   const { app } = createServer({ manager, enableTelemetry: false });
 
   manager.setMicVolume('kapula1', 30);

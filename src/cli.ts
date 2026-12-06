@@ -10,7 +10,7 @@ import type {
 } from './types.js';
 import type { DspPoint } from './dsp/points.js';
 import type { DspSnapshotItem } from './dsp/values.js';
-import type { DspAuditEntry, DspProposal } from './dsp/gate.js';
+import type { DspAuditEntry, DspProposal, DspWriteGateState } from './dsp/gate.js';
 import type {
   MixerMainView,
   NamedOutputView,
@@ -27,22 +27,51 @@ async function fetchJson<T>(path: string, options: RequestInit = {}): Promise<T>
   if (options.body && !headers['Content-Type']) {
     headers['Content-Type'] = 'application/json';
   }
+  let res: Response;
   try {
-    const res = await fetch(url, {
+    res = await fetch(url, {
       ...options,
       headers,
     });
-    if (!res.ok) {
-      const body = await res.text();
-      throw new Error(`HTTP ${res.status}: ${body}`);
-    }
-    return (await res.json()) as T;
   } catch (err: unknown) {
     const message = err instanceof Error ? err.message : String(err);
     console.error(`\x1b[31mError connecting to pisound daemon at ${url}:\x1b[0m ${message}`);
     console.error(`Is the pisound service running? (pnpm start)`);
     process.exit(1);
   }
+  if (!res.ok) {
+    // Refusals (e.g. 403 dsp_write_disabled, 409 hard_gate_off) come back as JSON bodies: show them as they are.
+    const body = await res.text();
+    console.error(`\x1b[31mHTTP ${res.status}\x1b[0m ${body}`);
+    process.exit(1);
+  }
+  return (await res.json()) as T;
+}
+
+/** Older mic and mix writes answer 202 with a proposal while the write gate is open; nothing is applied yet. */
+interface ProposalResponse {
+  ok: boolean;
+  status: string;
+  proposal: DspProposal;
+}
+
+/**
+ * Calls a route that proposes through the write gate. Prints the proposal (with its confirm commands)
+ * and returns null when the route proposed; returns the body when it applied directly.
+ */
+async function gatedFetch<T extends object>(path: string, options: RequestInit = {}): Promise<T | null> {
+  const res = await fetchJson<T | ProposalResponse>(path, options);
+  if (typeof res === 'object' && res !== null && 'proposal' in res) {
+    printDspProposal(res.proposal);
+    return null;
+  }
+  return res as T;
+}
+
+function printWriteGate(state: DspWriteGateState): void {
+  console.log(`\x1b[1mWrite gate\x1b[0m effective: ${state.effective === 'confirm' ? '\x1b[32mconfirm\x1b[0m' : '\x1b[31moff\x1b[0m'}`);
+  console.log(`  hard (PISOUND_DSP_WRITE, env): ${state.hard}`);
+  console.log(`  soft (runtime, starts off):    ${state.soft}`);
 }
 
 function printStatusTable(snapshot: SystemSoundSnapshot): void {
@@ -409,8 +438,24 @@ async function runDspCommand(args: string[]): Promise<void> {
     return;
   }
 
+  if (sub === 'gate') {
+    const mode = args[1];
+    if (mode === undefined) {
+      printWriteGate(await fetchJson<DspWriteGateState>('/api/v1/dsp/gate'));
+      return;
+    }
+    if (mode !== 'off' && mode !== 'confirm') {
+      console.error(`Usage: pisound dsp gate [off|confirm]`);
+      process.exit(1);
+    }
+    printWriteGate(
+      await fetchJson<DspWriteGateState>('/api/v1/dsp/gate', { method: 'PUT', body: JSON.stringify({ mode }) }),
+    );
+    return;
+  }
+
   console.error(
-    `Usage: pisound dsp <points [--zone z] [--writable] | values | router | outputs | sakasti | video | set | router-set | sakasti-set | video-set | confirm | changes>`,
+    `Usage: pisound dsp <points [--zone z] [--writable] | values | router | outputs | sakasti | video | set | router-set | sakasti-set | video-set | confirm | changes | gate [off|confirm]>`,
   );
   process.exit(1);
 }
@@ -496,28 +541,31 @@ export async function runCli(): Promise<void> {
         console.error(`Invalid master volume: ${args[3]}. Must be 0..100.`);
         process.exit(1);
       }
-      const res = await fetchJson<{ ok: boolean; master: MixMasterState }>(`/api/v1/mixes/${mixId}/master/volume`, {
+      const res = await gatedFetch<{ ok: boolean; master: MixMasterState }>(`/api/v1/mixes/${mixId}/master/volume`, {
         method: 'POST',
         body: JSON.stringify({ volumePercent: volNum }),
       });
+      if (!res) return;
       console.log(`\x1b[32m[OK]\x1b[0m Mix '${mixId}' master volume set to ${res.master.volumePercent}%`);
       return;
     }
 
     if (sub === 'mute') {
-      const res = await fetchJson<{ ok: boolean; master: MixMasterState }>(`/api/v1/mixes/${mixId}/master/mute`, {
+      const res = await gatedFetch<{ ok: boolean; master: MixMasterState }>(`/api/v1/mixes/${mixId}/master/mute`, {
         method: 'POST',
         body: JSON.stringify({ muted: true }),
       });
+      if (!res) return;
       console.log(`\x1b[31m[MUTED]\x1b[0m Mix '${mixId}' master is now MUTED`);
       return;
     }
 
     if (sub === 'unmute') {
-      const res = await fetchJson<{ ok: boolean; master: MixMasterState }>(`/api/v1/mixes/${mixId}/master/mute`, {
+      const res = await gatedFetch<{ ok: boolean; master: MixMasterState }>(`/api/v1/mixes/${mixId}/master/mute`, {
         method: 'POST',
         body: JSON.stringify({ muted: false }),
       });
+      if (!res) return;
       console.log(`\x1b[32m[OPEN]\x1b[0m Mix '${mixId}' master is now UNMUTED`);
       return;
     }
@@ -567,35 +615,38 @@ export async function runCli(): Promise<void> {
     const action = args[3];
 
     if (!action || action === 'toggle') {
-      const res = await fetchJson<{ ok: boolean; send: ChannelMixSend }>(
+      const res = await gatedFetch<{ ok: boolean; send: ChannelMixSend }>(
         `/api/v1/mixes/${mixId}/channels/${channelId}/toggle`,
         { method: 'POST' }
       );
+      if (!res) return;
       const st = res.send.enabled ? '\x1b[32mROUTED (ON)\x1b[0m' : '\x1b[31mMUTED (OFF)\x1b[0m';
       console.log(`\x1b[32m[OK]\x1b[0m ${channelId} in mix '${mixId}' toggled -> ${st}`);
       return;
     }
 
     if (action === 'on') {
-      const res = await fetchJson<{ ok: boolean; send: ChannelMixSend }>(
+      const res = await gatedFetch<{ ok: boolean; send: ChannelMixSend }>(
         `/api/v1/mixes/${mixId}/channels/${channelId}`,
         {
           method: 'POST',
           body: JSON.stringify({ enabled: true }),
         }
       );
+      if (!res) return;
       console.log(`\x1b[32m[OK]\x1b[0m ${channelId} is now \x1b[32m\x1b[1mROUTED (ON)\x1b[0m in mix '${mixId}'`);
       return;
     }
 
     if (action === 'off') {
-      const res = await fetchJson<{ ok: boolean; send: ChannelMixSend }>(
+      const res = await gatedFetch<{ ok: boolean; send: ChannelMixSend }>(
         `/api/v1/mixes/${mixId}/channels/${channelId}`,
         {
           method: 'POST',
           body: JSON.stringify({ enabled: false }),
         }
       );
+      if (!res) return;
       console.log(`\x1b[33m[OK]\x1b[0m ${channelId} is now \x1b[31m\x1b[1mMUTED (OFF)\x1b[0m in mix '${mixId}'`);
       return;
     }
@@ -606,13 +657,14 @@ export async function runCli(): Promise<void> {
         console.error(`Invalid volume percentage: ${args[4]}. Must be 0..100.`);
         process.exit(1);
       }
-      const res = await fetchJson<{ ok: boolean; send: ChannelMixSend }>(
+      const res = await gatedFetch<{ ok: boolean; send: ChannelMixSend }>(
         `/api/v1/mixes/${mixId}/channels/${channelId}`,
         {
           method: 'POST',
           body: JSON.stringify({ volumePercent: volNum }),
         }
       );
+      if (!res) return;
       console.log(`\x1b[32m[OK]\x1b[0m ${channelId} gain set to ${res.send.volumePercent}% in mix '${mixId}'`);
       return;
     }
@@ -637,36 +689,40 @@ export async function runCli(): Promise<void> {
     }
 
     if (action === 'on') {
-      const res = await fetchJson<{ ok: boolean; channel: MicChannelState }>(`/api/v1/mics/${micId}/state`, {
+      const res = await gatedFetch<{ ok: boolean; channel: MicChannelState }>(`/api/v1/mics/${micId}/state`, {
         method: 'POST',
         body: JSON.stringify({ on: true }),
       });
+      if (!res) return;
       console.log(`\x1b[32m[OK]\x1b[0m ${res.channel.name} (${res.channel.id}) is now \x1b[32m\x1b[1mON (Live)\x1b[0m`);
       return;
     }
 
     if (action === 'off') {
-      const res = await fetchJson<{ ok: boolean; channel: MicChannelState }>(`/api/v1/mics/${micId}/state`, {
+      const res = await gatedFetch<{ ok: boolean; channel: MicChannelState }>(`/api/v1/mics/${micId}/state`, {
         method: 'POST',
         body: JSON.stringify({ on: false }),
       });
+      if (!res) return;
       console.log(`\x1b[33m[OK]\x1b[0m ${res.channel.name} (${res.channel.id}) is now \x1b[31m\x1b[1mMUTED (Off)\x1b[0m`);
       return;
     }
 
     if (action === 'toggle') {
-      const res = await fetchJson<{ ok: boolean; channel: MicChannelState }>(`/api/v1/mics/${micId}/toggle`, {
+      const res = await gatedFetch<{ ok: boolean; channel: MicChannelState }>(`/api/v1/mics/${micId}/toggle`, {
         method: 'POST',
       });
+      if (!res) return;
       const st = res.channel.isOn ? '\x1b[32mON (Live)\x1b[0m' : '\x1b[31mMUTED (Off)\x1b[0m';
       console.log(`\x1b[32m[OK]\x1b[0m ${res.channel.name} toggled -> ${st}`);
       return;
     }
 
     if (action === 'solo') {
-      const res = await fetchJson<{ ok: boolean; solo: string; channel: MicChannelState }>(`/api/v1/mics/${micId}/solo`, {
+      const res = await gatedFetch<{ ok: boolean; solo: string; channel: MicChannelState }>(`/api/v1/mics/${micId}/solo`, {
         method: 'POST',
       });
+      if (!res) return;
       console.log(`\x1b[35m\x1b[1m[SOLO ACTIVE]\x1b[0m ${res.channel.name} (${res.channel.id}) is ON. All other wireless mics MUTED.`);
       return;
     }
@@ -677,10 +733,11 @@ export async function runCli(): Promise<void> {
         console.error(`Invalid volume percentage: ${args[3]}. Must be 0..100.`);
         process.exit(1);
       }
-      const res = await fetchJson<{ ok: boolean; channel: MicChannelState }>(`/api/v1/mics/${micId}/volume`, {
+      const res = await gatedFetch<{ ok: boolean; channel: MicChannelState }>(`/api/v1/mics/${micId}/volume`, {
         method: 'POST',
         body: JSON.stringify({ volumePercent: volNum }),
       });
+      if (!res) return;
       console.log(`\x1b[32m[OK]\x1b[0m ${res.channel.name} volume set to ${res.channel.volumePercent}%`);
       return;
     }
@@ -691,10 +748,11 @@ export async function runCli(): Promise<void> {
         console.error(`Usage: pisound mic <id> profile <speech|vocal|guitar|piano|choir|organ|drums|ambient|custom>`);
         process.exit(1);
       }
-      const res = await fetchJson<{ ok: boolean; channel: MicChannelState }>(`/api/v1/mics/${micId}/profile`, {
+      const res = await gatedFetch<{ ok: boolean; channel: MicChannelState }>(`/api/v1/mics/${micId}/profile`, {
         method: 'POST',
         body: JSON.stringify({ profile: profileName }),
       });
+      if (!res) return;
       console.log(`\x1b[32m[OK]\x1b[0m ${res.channel.name} profile set to \x1b[1m\x1b[36m${res.channel.profile}\x1b[0m (Fader: ${res.channel.volumePercent}%, AGC: ${res.channel.agc.mode}, HPF: ${res.channel.eq.hpfHz}Hz)`);
       return;
     }
@@ -727,12 +785,14 @@ export async function runCli(): Promise<void> {
   if (command === 'wireless') {
     const sub = args[1];
     if (sub === 'mute-all' || sub === 'off') {
-      await fetchJson('/api/v1/groups/wireless/mute-all', { method: 'POST' });
+      const res = await gatedFetch('/api/v1/groups/wireless/mute-all', { method: 'POST' });
+      if (!res) return;
       console.log(`\x1b[31m\x1b[1m[ALL WIRELESS MUTED]\x1b[0m All 14 wireless mics are now MUTED.`);
       return;
     }
     if (sub === 'all-on' || sub === 'on') {
-      await fetchJson('/api/v1/groups/wireless/unmute-all', { method: 'POST' });
+      const res = await gatedFetch('/api/v1/groups/wireless/unmute-all', { method: 'POST' });
+      if (!res) return;
       console.log(`\x1b[32m\x1b[1m[ALL WIRELESS OPEN]\x1b[0m All 14 wireless mics are now OPEN.`);
       return;
     }
