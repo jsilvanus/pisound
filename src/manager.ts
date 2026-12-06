@@ -45,6 +45,7 @@ import {
   type DspWriteMode,
   type DspPointValue,
 } from './dsp/gate.js';
+import { AgcGate, type AgcGateMode, type AgcGateState } from './dsp/agc-gate.js';
 
 /** Rate for the read-only DSP subscriptions (non-meter points), in ms. */
 const DSP_SUBSCRIBE_RATE_MS = 100;
@@ -95,6 +96,10 @@ export interface SoundManagerOptions {
   dspWriteMode?: DspWriteMode | undefined;
   /** Soft layer of the DSP write gate (runtime). Default 'off' at every start-up. Ignored unless hard is 'confirm'. */
   dspSoftMode?: DspWriteMode | undefined;
+  /** Hard layer of the AGC gate. Overrides PISOUND_AGC_WRITE. Default: from the environment (off). */
+  agcWriteMode?: AgcGateMode | undefined;
+  /** Soft layer of the AGC gate (runtime). Default 'off' at every start-up. Ignored unless hard is 'bypass'. */
+  agcSoftMode?: AgcGateMode | undefined;
 }
 
 export class SoundManager extends EventEmitter {
@@ -109,6 +114,7 @@ export class SoundManager extends EventEmitter {
   private channelHoldTimers = new Map<string, number>();
   private readonly dspCache = new DspValueCache();
   private readonly dspGate: DspChangeGate;
+  private readonly agcGate: AgcGate;
 
   constructor(options: SoundManagerOptions = {}) {
     super();
@@ -166,6 +172,7 @@ export class SoundManager extends EventEmitter {
         eq: { ...profileDef.defaultEq },
         agc: { ...profileDef.defaultAgc },
         signalPresent: false,
+        agcDryRun: false,
         peakDbfs: -60, // ambient silence floor
         lastChangedAt: now,
         mixes: channelMixes,
@@ -193,6 +200,14 @@ export class SoundManager extends EventEmitter {
         this.emit('gate_change', state);
       },
       getCurrent: (pointId) => this.getDspPointValue(pointId),
+    });
+
+    this.agcGate = new AgcGate({
+      mode: options.agcWriteMode,
+      softMode: options.agcSoftMode,
+      onChange: (state) => {
+        this.emit('agc_gate_change', state);
+      },
     });
 
     this.setupSoundwebListeners();
@@ -708,6 +723,16 @@ export class SoundManager extends EventEmitter {
     return this.dspGate.setSoft(mode);
   }
 
+  /** Both layers of the AGC gate (hard, soft, effective). */
+  public getAgcGateState(): AgcGateState {
+    return this.agcGate.getState();
+  }
+
+  /** Soft layer switch of the AGC gate. Throws AgcGateError hard_gate_off when hard is off. */
+  public setAgcGateSoft(mode: AgcGateMode): AgcGateState {
+    return this.agcGate.setSoft(mode);
+  }
+
   private requireChannel(id: string): MicChannelState {
     const channel = this.channels.get(id);
     if (!channel) {
@@ -1096,11 +1121,14 @@ export class SoundManager extends EventEmitter {
 
   public tickAutoPi(deltaMs: number): void {
     const now = Date.now();
+    // AGC gate: the rider sends only when it is bypass (both layers). The general write gate is not consulted.
+    const sending = this.agcGate.getState().effective === 'bypass';
 
     for (const channel of this.channels.values()) {
       if (!channel.isOn || channel.agc.mode !== 'agc-pi') {
         continue;
       }
+      channel.agcDryRun = !sending;
 
       const agc = channel.agc;
       const peak = channel.peakDbfs;
@@ -1149,9 +1177,11 @@ export class SoundManager extends EventEmitter {
         channel.volumePercent = Math.round(newVolume * 10) / 10;
         channel.lastChangedAt = new Date().toISOString();
 
-        // Dispatch updated fader to BLU-100
-        const { nodeId, objectId, gainParam } = this.getChannelSendParams(channel);
-        this.soundweb.send(buildSetGainPercentPacket(gainParam, channel.volumePercent, nodeId, objectId));
+        // Dispatch updated fader to BLU-100 only when the AGC gate is bypass; otherwise dry run (state only).
+        if (sending) {
+          const { nodeId, objectId, gainParam } = this.getChannelSendParams(channel);
+          this.soundweb.send(buildSetGainPercentPacket(gainParam, channel.volumePercent, nodeId, objectId));
+        }
         this.emit('mic_change', channel);
       }
     }

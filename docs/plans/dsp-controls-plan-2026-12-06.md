@@ -152,6 +152,7 @@ with Audio Architect, flip `verified` flags. Any live write needs Juha in the th
 - B6 done: HTTP and CLI read API, commit fd1cdd3.
 - B7 done: HTTP and CLI set API through the gate, commit fe0ca28.
 - B8 done: OpenAPI for all routes (`docs/openapi.json`, served at `/api/v1/openapi.json`), `docs/dsp-points.md`, README and CONTRACT DSP sections; this commit.
+- G2 done: separate AGC gate with hard (`PISOUND_AGC_WRITE`, env) and soft (`/api/v1/agc/gate`, runtime, starts off) layers (`src/dsp/agc-gate.ts`). The agc-pi loop sends only when effective is bypass; otherwise it dry-runs (`agcDryRun`). The general write gate is not consulted for AGC sends. Routes, CLI `pisound agc gate`, OpenAPI, README and CONTRACT updated; this commit.
 
 ## Follow-up (Juha 2026-12-06): gate the older writes, separate AGC gate
 

@@ -4,7 +4,7 @@
     "title": "pisound API",
     "version": "0.1.0",
     "summary": "Sound, microphone and DSP controller for the BSS Soundweb London BLU-100 (HiQnet London DI).",
-    "description": "REST and SSE API of the pisound service (default port 3105).\n\nWrite safety for the DSP:\n- Every new DSP write goes through the change gate. Set routes under /api/v1/dsp/* and the preset and reset routes only PROPOSE a change (HTTP 202). Nothing is sent until the gate's final confirmation (POST /api/v1/dsp/changes/{id}/confirm).\n- The write gate has two layers. Hard: PISOUND_DSP_WRITE=confirm (env, default off). Soft: PUT /api/v1/dsp/gate {mode: off|confirm}, starts off at every start-up and can never be confirm while hard is off (409 hard_gate_off). Effective = confirm only when both are confirm. While the gate is off every proposal is refused with 403 dsp_write_disabled, and state and packets are untouched.\n- Zone pa (anything that can reach the PA) needs two confirmations. Step 2 must carry the restatementHash returned with the proposal after step 1.\n\nThe older mic and mix write endpoints (mics state, toggle, solo, volume, profile, groups mute-all and unmute-all, mixes master and channel) are proposals through the same gate: 202 with a proposal, 403 while the gate is off. Known gap: the AGC agc-pi loop still writes to the DSP directly; it gets its own gate (AGC gate, pending)."
+    "description": "REST and SSE API of the pisound service (default port 3105).\n\nWrite safety for the DSP:\n- Every new DSP write goes through the change gate. Set routes under /api/v1/dsp/* and the preset and reset routes only PROPOSE a change (HTTP 202). Nothing is sent until the gate's final confirmation (POST /api/v1/dsp/changes/{id}/confirm).\n- The write gate has two layers. Hard: PISOUND_DSP_WRITE=confirm (env, default off). Soft: PUT /api/v1/dsp/gate {mode: off|confirm}, starts off at every start-up and can never be confirm while hard is off (409 hard_gate_off). Effective = confirm only when both are confirm. While the gate is off every proposal is refused with 403 dsp_write_disabled, and state and packets are untouched.\n- Zone pa (anything that can reach the PA) needs two confirmations. Step 2 must carry the restatementHash returned with the proposal after step 1.\n\nThe older mic and mix write endpoints (mics state, toggle, solo, volume, profile, groups mute-all and unmute-all, mixes master and channel) are proposals through the same gate: 202 with a proposal, 403 while the gate is off. AGC gate (separate from the write gate): the agc-pi fader rider sends its fader packets only when the AGC gate is bypass. Hard: PISOUND_AGC_WRITE=bypass (env, default off). Soft: PUT /api/v1/agc/gate {mode: off|bypass}, starts off at every start-up and can never be bypass while hard is off (409 hard_gate_off). Effective = bypass only when both are bypass. The general write gate is not consulted for these sends. While the AGC gate is off the rider still computes and updates volumePercent, but sends nothing and reports agcDryRun true."
   },
   "servers": [
     {
@@ -30,7 +30,7 @@
         "tags": ["core"],
         "operationId": "getHealth",
         "summary": "Service health",
-        "description": "The service is ok even when the DSP is offline (the AV system is often off). status is degraded only when the DSP is neither connected nor simulated. writeGate shows both layers of the DSP write gate (hard, soft, effective).",
+        "description": "The service is ok even when the DSP is offline (the AV system is often off). status is degraded only when the DSP is neither connected nor simulated. writeGate shows both layers of the DSP write gate (hard, soft, effective). agcGate shows both layers of the AGC gate (hard, soft, effective).",
         "responses": {
           "200": {
             "description": "Health",
@@ -309,7 +309,7 @@
       "post": {
         "tags": ["mics"],
         "operationId": "setMicAgc",
-        "summary": "Change AGC settings (local configuration, nothing is sent; the agc-pi loop still writes directly until the AGC gate lands)",
+        "summary": "Change AGC settings (local configuration, nothing is sent; the agc-pi loop sends fader packets only while the AGC gate is bypass)",
         "parameters": [{ "$ref": "#/components/parameters/MicId" }],
         "requestBody": { "required": true, "content": { "application/json": { "schema": { "$ref": "#/components/schemas/AgcConfigPatch" } } } },
         "responses": {
@@ -706,6 +706,49 @@
         }
       }
     },
+  "/api/v1/agc/gate": {
+    "get": {
+      "tags": ["dsp-write"],
+      "operationId": "getAgcGate",
+      "summary": "AGC gate state (hard, soft, effective)",
+      "description": "hard is PISOUND_AGC_WRITE (env). soft starts off at every start-up and is set with PUT. effective is bypass only when both are bypass.",
+      "responses": {
+        "200": {
+          "description": "AGC gate state",
+          "content": { "application/json": { "schema": { "$ref": "#/components/schemas/AgcGate" } } }
+        }
+      }
+    },
+    "put": {
+      "tags": ["dsp-write"],
+      "operationId": "setAgcGate",
+      "summary": "Set the soft layer of the AGC gate",
+      "description": "Immediate. bypass lets the agc-pi loop send fader packets for channels with AGC on, without the general write gate. off stops those sends at once. bypass is refused with 409 hard_gate_off while PISOUND_AGC_WRITE is not bypass.",
+      "requestBody": {
+        "required": true,
+        "content": {
+          "application/json": {
+            "schema": {
+              "type": "object",
+              "required": ["mode"],
+              "properties": { "mode": { "type": "string", "enum": ["off", "bypass"] } }
+            }
+          }
+        }
+      },
+      "responses": {
+        "200": {
+          "description": "New AGC gate state",
+          "content": { "application/json": { "schema": { "$ref": "#/components/schemas/AgcGate" } } }
+        },
+        "400": { "$ref": "#/components/responses/BadRequest" },
+        "409": {
+          "description": "hard_gate_off: PISOUND_AGC_WRITE is not bypass. Nothing changed.",
+          "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } }
+        }
+      }
+    }
+  },
   "/api/v1/dsp/gate": {
     "get": {
       "tags": [
@@ -945,6 +988,16 @@
       }
     },
     "schemas": {
+      "AgcGate": {
+        "type": "object",
+        "description": "Both layers of the AGC gate for the agc-pi fader rider. effective is the stricter of the two.",
+        "required": ["hard", "soft", "effective"],
+        "properties": {
+          "hard": { "type": "string", "enum": ["off", "bypass"], "description": "PISOUND_AGC_WRITE (env). Fixed for the life of the process." },
+          "soft": { "type": "string", "enum": ["off", "bypass"], "description": "Runtime switch, GET/PUT /api/v1/agc/gate. Starts off." },
+          "effective": { "type": "string", "enum": ["off", "bypass"], "description": "bypass only when hard and soft are both bypass." }
+        }
+      },
       "WriteGate": {
         "type": "object",
         "description": "Both layers of the DSP write gate. effective is the stricter of the two.",
@@ -995,6 +1048,9 @@
           "writeGate": {
             "$ref": "#/components/schemas/WriteGate"
           },
+          "agcGate": {
+            "$ref": "#/components/schemas/AgcGate"
+          },
           "status": { "type": "string", "enum": ["ok", "degraded"] },
           "service": { "type": "string", "const": "pisound" },
           "dsp": { "type": "object", "required": ["status", "mode"], "properties": { "status": { "type": "string" }, "mode": { "type": "string" } }, "additionalProperties": true },
@@ -1016,6 +1072,9 @@
         "properties": {
           "writeGate": {
             "$ref": "#/components/schemas/WriteGate"
+          },
+          "agcGate": {
+            "$ref": "#/components/schemas/AgcGate"
           },
           "channels": { "type": "array", "items": { "$ref": "#/components/schemas/Channel" } }
         },
@@ -1046,6 +1105,7 @@
           "lastChangedAt": { "type": "string", "format": "date-time" },
           "eq": { "$ref": "#/components/schemas/ChannelEq" },
           "agc": { "$ref": "#/components/schemas/AgcConfig" },
+          "agcDryRun": { "type": "boolean", "description": "true while the agc-pi loop computes but does not send (AGC gate off). false when it sends." },
           "mixes": { "type": "object", "additionalProperties": { "$ref": "#/components/schemas/ChannelMixSend" } }
         }
       },

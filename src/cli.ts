@@ -11,6 +11,7 @@ import type {
 import type { DspPoint } from './dsp/points.js';
 import type { DspSnapshotItem } from './dsp/values.js';
 import type { DspAuditEntry, DspProposal, DspWriteGateState } from './dsp/gate.js';
+import type { AgcGateState } from './dsp/agc-gate.js';
 import type {
   MixerMainView,
   NamedOutputView,
@@ -72,6 +73,31 @@ function printWriteGate(state: DspWriteGateState): void {
   console.log(`\x1b[1mWrite gate\x1b[0m effective: ${state.effective === 'confirm' ? '\x1b[32mconfirm\x1b[0m' : '\x1b[31moff\x1b[0m'}`);
   console.log(`  hard (PISOUND_DSP_WRITE, env): ${state.hard}`);
   console.log(`  soft (runtime, starts off):    ${state.soft}`);
+}
+
+function printAgcGate(state: AgcGateState): void {
+  console.log(`\x1b[1mAGC gate\x1b[0m effective: ${state.effective === 'bypass' ? '\x1b[32mbypass\x1b[0m' : '\x1b[31moff\x1b[0m'}`);
+  console.log(`  hard (PISOUND_AGC_WRITE, env): ${state.hard}`);
+  console.log(`  soft (runtime, starts off):    ${state.soft}`);
+}
+
+async function runAgcCommand(args: string[]): Promise<void> {
+  const sub = args[0];
+  if (sub === 'gate') {
+    const mode = args[1];
+    if (mode === undefined) {
+      printAgcGate(await fetchJson<AgcGateState>('/api/v1/agc/gate'));
+      return;
+    }
+    if (mode !== 'off' && mode !== 'bypass') {
+      console.error(`Usage: pisound agc gate [off|bypass]`);
+      process.exit(1);
+    }
+    printAgcGate(await fetchJson<AgcGateState>('/api/v1/agc/gate', { method: 'PUT', body: JSON.stringify({ mode }) }));
+    return;
+  }
+  console.error(`Usage: pisound agc gate [off|bypass]`);
+  process.exit(1);
 }
 
 function printStatusTable(snapshot: SystemSoundSnapshot): void {
@@ -805,6 +831,11 @@ export async function runCli(): Promise<void> {
     return;
   }
 
+  if (command === 'agc') {
+    await runAgcCommand(args.slice(1));
+    return;
+  }
+
   if (command === 'preset') {
     const target = args[1];
     if (!target) {
@@ -844,6 +875,7 @@ Usage:
   pisound wireless mute-all                Instantly mute all wireless mics
   pisound wireless all-on                  Unmute all wireless mics
   pisound preset <normal|mixer|open|mute>  Recall an audio routing preset
+  pisound agc gate [off|bypass]            Show or set the AGC gate (soft layer; hard is PISOUND_AGC_WRITE)
   pisound dsp points [--zone z] [--writable] List DSP point catalog (zones: pa, sakasti, stream, radio, input, meter)
   pisound dsp values                       Show cached DSP values (decoded, with raw)
   pisound dsp router                       14x14 router matrix (● on, · off, ? not read)

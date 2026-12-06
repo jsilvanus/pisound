@@ -115,4 +115,11 @@ Read views come from the DSP value cache (subscriptions only, nothing is sent). 
 * Anything that can reach the PA (zone `pa`: PA changes, presets, reset) needs double confirmation with the restatement hash.
 * Sali mix relabel: the `sali` mix is "Puhemikit (Mic Mixer, ei Sali-pääsumma)" and its master is the Mic Mixer main fader (Obj 260 param 20000/20001). See section 4.
 
-> **Known gap:** the AGC `agc-pi` loop (100 ms fader rider) still writes to the DSP directly. It is not behind the general write gate yet; it gets its own AGC gate (`PISOUND_AGC_WRITE`, pending). The older mic and mix endpoints are gated as described above.
+### AGC gate
+
+The `agc-pi` fader rider (100 ms loop) is not proposed through the write gate. It has its own gate, with a hard layer (env) and a soft layer (runtime). The effective mode is the stricter of the two.
+* Hard: `PISOUND_AGC_WRITE=bypass` (env). Anything else is `off`. Default `off`.
+* Soft: `GET /api/v1/agc/gate` and `PUT /api/v1/agc/gate` `{"mode":"off"|"bypass"}`. It starts `off` at every start-up and can never be `bypass` while hard is `off` (409 `hard_gate_off`). Turning it `off` is immediate.
+* Effective is `bypass` only when both layers are `bypass`. Then the rider sends fader packets for channels whose AGC mode is `agc-pi`, bypassing the general write gate. Nothing else bypasses it, and the general gate is not consulted.
+* With the AGC gate `off`, the rider still computes and updates the channel volume, sends nothing, and reports `agcDryRun: true`.
+* `/health` and `/api/v1/status` carry `agcGate` next to `writeGate`. SSE event: `agc_gate_change`.

@@ -4,6 +4,7 @@ import { fileURLToPath } from 'node:url';
 import fastify, { type FastifyInstance, type FastifyReply } from 'fastify';
 import { ManagerInputError, SoundManager } from './manager.js';
 import { DspGateError, type ChangeItem, type DspGateErrorCode, type DspProposal } from './dsp/gate.js';
+import { AgcGateError } from './dsp/agc-gate.js';
 import type { DspZone } from './dsp/points.js';
 import {
   DspSetError,
@@ -162,6 +163,7 @@ export function createServer(options: ServerOptions = {}): {
         total: manager.getAllChannels().filter((c) => c.isOn).length,
       },
       writeGate: manager.getWriteGateState(),
+      agcGate: manager.getAgcGateState(),
       timestamp: new Date().toISOString(),
     };
   });
@@ -192,7 +194,7 @@ export function createServer(options: ServerOptions = {}): {
 
   // 2. Full system status snapshot
   app.get('/api/v1/status', async () => {
-    return { ...manager.getSnapshot(), writeGate: manager.getWriteGateState() };
+    return { ...manager.getSnapshot(), writeGate: manager.getWriteGateState(), agcGate: manager.getAgcGateState() };
   });
 
   // 3. List available input profiles
@@ -422,6 +424,24 @@ export function createServer(options: ServerOptions = {}): {
     }
   });
 
+  // 17c3. AGC gate: soft layer of the fader rider (agc-pi). Hard layer is PISOUND_AGC_WRITE (env, not changeable here).
+  app.get('/api/v1/agc/gate', async () => manager.getAgcGateState());
+
+  app.put<{ Body: { mode?: unknown } }>('/api/v1/agc/gate', async (req, reply) => {
+    const mode = req.body?.mode;
+    if (mode !== 'off' && mode !== 'bypass') {
+      return reply.status(400).send({ error: 'bad_mode', message: "Field 'mode' must be 'off' or 'bypass'" });
+    }
+    try {
+      return manager.setAgcGateSoft(mode);
+    } catch (err: unknown) {
+      if (err instanceof AgcGateError) {
+        return reply.status(409).send({ error: err.code, message: err.message });
+      }
+      return replyGateError(reply, err);
+    }
+  });
+
   // 17d. DSP read API. GET only: these read the value cache and the catalog and never send to the DSP.
   app.get<{ Querystring: { zone?: string; writable?: string } }>('/api/v1/dsp/points', async (req, reply) => {
     const { zone, writable } = req.query;
@@ -542,6 +562,10 @@ export function createServer(options: ServerOptions = {}): {
       reply.raw.write(`event: gate_change\ndata: ${JSON.stringify(state)}\n\n`);
     };
 
+    const onAgcGateChange = (state: unknown) => {
+      reply.raw.write(`event: agc_gate_change\ndata: ${JSON.stringify(state)}\n\n`);
+    };
+
     manager.on('mic_change', onMicChange);
     manager.on('preset_change', onPresetChange);
     manager.on('bulk_change', onBulkChange);
@@ -549,6 +573,7 @@ export function createServer(options: ServerOptions = {}): {
     manager.on('mix_channel_change', onMixChannelChange);
     manager.on('dsp_value', onDspValue);
     manager.on('gate_change', onGateChange);
+    manager.on('agc_gate_change', onAgcGateChange);
 
     req.raw.on('close', () => {
       manager.off('mic_change', onMicChange);
@@ -558,6 +583,7 @@ export function createServer(options: ServerOptions = {}): {
       manager.off('mix_channel_change', onMixChannelChange);
       manager.off('dsp_value', onDspValue);
       manager.off('gate_change', onGateChange);
+      manager.off('agc_gate_change', onAgcGateChange);
     });
   });
 
