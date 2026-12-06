@@ -190,8 +190,8 @@ the effective mode is the stricter of the two.
   enabling it only allows proposals; each write still needs its confirmations.
 - AGC gate: hard `PISOUND_AGC_WRITE = off|bypass` (env, default off). Soft
   `GET/PUT /api/v1/agc/gate {mode: off|bypass}`, starts `off` at every start-up, can't exceed hard.
-  Soft OFF is immediate. Soft ON (bypass) is a gate proposal (zone `pa`, 2 confirmations) through
-  the general gate, so it needs the general gate effective `confirm`. (Replaces the runtime part
-  of G2 above.)
+  Soft on/off is immediate and works even when the general write gate is off (that is the point
+  of the bypass); the hard env layer is the safety. (Replaces the runtime part of G2 above,
+  including the "pa proposal" lines.)
 - Both gates' state (hard, soft, effective) appear in `/health`, `/api/v1/status` and SSE
   `gate_change` events.
