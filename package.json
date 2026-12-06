@@ -14,7 +14,8 @@
     "start": "node dist/main.js",
     "test": "tsx --test tests/**/*.test.ts",
     "cli": "tsx src/cli.ts",
-    "sim": "node scripts/simulate-soundweb.mjs"
+    "sim": "node scripts/simulate-soundweb.mjs",
+    "docs:points": "tsx scripts/gen-dsp-points.ts"
   },
   "bin": {
     "pisound": "bin/pisound.mjs"
@@ -29,7 +30,8 @@
   },
   "files": [
     "dist",
-    "bin"
+    "bin",
+    "docs/openapi.json"
   ],
   "pi": {
     "service": "pisound",

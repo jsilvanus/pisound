@@ -1,3 +1,6 @@
+import { readFileSync } from 'node:fs';
+import { dirname, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import fastify, { type FastifyInstance, type FastifyReply } from 'fastify';
 import { SoundManager } from './manager.js';
 import { DspGateError, type ChangeItem, type DspGateErrorCode } from './dsp/gate.js';
@@ -27,6 +30,28 @@ import {
   type MicGroup,
   type RoutingPresetKey,
 } from './types.js';
+
+/** One registered HTTP route, as the server exposes it (HEAD twins are left out). */
+export interface RegisteredRoute {
+  method: string;
+  /** Fastify route pattern, e.g. /api/v1/mics/:id/state. */
+  path: string;
+}
+
+/**
+ * Served as-is at GET /api/v1/openapi.json. Resolved from this file's location, so it works from
+ * src/ (tsx) and dist/ (after build): both sit one level below the package root.
+ */
+const OPENAPI_PATH = resolve(dirname(fileURLToPath(import.meta.url)), '..', 'docs', 'openapi.json');
+
+function loadOpenApiText(): string | undefined {
+  try {
+    return readFileSync(OPENAPI_PATH, 'utf8');
+  } catch (err: unknown) {
+    console.warn(`[PISOUND] docs/openapi.json not readable at ${OPENAPI_PATH}: ${String(err)}`);
+    return undefined;
+  }
+}
 
 export interface ServerOptions {
   port?: number | undefined;
@@ -69,10 +94,20 @@ export function createServer(options: ServerOptions = {}): {
   app: FastifyInstance;
   manager: SoundManager;
   telemetrySender?: TelemetrySender | undefined;
+  /** Every route registered on the app, in registration order. Used by the OpenAPI drift test. */
+  routes: readonly RegisteredRoute[];
   start: () => Promise<string>;
   stop: () => Promise<void>;
 } {
   const app = fastify({ logger: false });
+  const routes: RegisteredRoute[] = [];
+  app.addHook('onRoute', (opts) => {
+    const methods = Array.isArray(opts.method) ? opts.method : [opts.method];
+    for (const method of methods) {
+      if (method !== 'HEAD') routes.push({ method, path: opts.url });
+    }
+  });
+  const openApiText = loadOpenApiText();
   const manager = options.manager ?? new SoundManager();
   const port = options.port ?? parseInt(process.env.PISOUND_PORT || '3105', 10);
   const host = options.host ?? (process.env.PISOUND_HOST || '0.0.0.0');
@@ -121,6 +156,14 @@ export function createServer(options: ServerOptions = {}): {
       },
       timestamp: new Date().toISOString(),
     };
+  });
+
+  // 1a. OpenAPI 3.1 document for every route in this file (docs/openapi.json).
+  app.get('/api/v1/openapi.json', async (_req, reply) => {
+    if (openApiText === undefined) {
+      return reply.status(503).send({ error: 'openapi_unavailable', message: 'docs/openapi.json is missing' });
+    }
+    return reply.type('application/json; charset=utf-8').send(openApiText);
   });
 
   // 1b. Active Probe endpoint (POST or GET /api/v1/probe)
@@ -547,6 +590,7 @@ export function createServer(options: ServerOptions = {}): {
     app,
     manager,
     telemetrySender,
+    routes,
     start: async () => {
       telemetrySender?.start();
       await app.listen({ port, host });

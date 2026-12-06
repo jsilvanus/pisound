@@ -141,3 +141,14 @@ Main only, through a Pi remote-control thread, never during services (Sun 9-12, 
 Ship with `PISOUND_DSP_WRITE=off`. First live step is read-only: compare `GET /api/v1/dsp/*`
 with Audio Architect, flip `verified` flags. Any live write needs Juha in the thread
 (double confirmation for PA).
+
+## Status
+
+- B1 done: point catalog (`src/dsp/points.ts`), commit 350196c.
+- B2 done: value codec and cache (`src/dsp/values.ts`), commit 433f25e.
+- B3 done: read-only subscriptions for catalog points, commit e67354e.
+- B4 done: mix master mapping fixed (Sali is Mic Mixer main, Striimi has no master mute), commit 2258220.
+- B5 done: change gate, off by default (`src/dsp/gate.ts`), commit 2394403.
+- B6 done: HTTP and CLI read API, commit fd1cdd3.
+- B7 done: HTTP and CLI set API through the gate, commit fe0ca28.
+- B8 done: OpenAPI for all routes (`docs/openapi.json`, served at `/api/v1/openapi.json`), `docs/dsp-points.md`, README and CONTRACT DSP sections; this commit.

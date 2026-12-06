@@ -1,0 +1,1275 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "pisound API",
+    "version": "0.1.0",
+    "summary": "Sound, microphone and DSP controller for the BSS Soundweb London BLU-100 (HiQnet London DI).",
+    "description": "REST and SSE API of the pisound service (default port 3105).\n\nWrite safety for the DSP:\n- Every new DSP write goes through the change gate. Set routes under /api/v1/dsp/* and the preset and reset routes only PROPOSE a change (HTTP 202). Nothing is sent until the gate's final confirmation (POST /api/v1/dsp/changes/{id}/confirm).\n- The gate is off unless PISOUND_DSP_WRITE=confirm. In off mode every proposal is refused with 403 dsp_write_disabled.\n- Zone pa (anything that can reach the PA) needs two confirmations. Step 2 must carry the restatementHash returned with the proposal after step 1.\n\nKnown gap: the older mic and mix endpoints (mics state, volume, solo, profile, groups mute-all and unmute-all, mixes master and channel, and the AGC agc-pi loop) still write to the DSP directly. They are NOT behind PISOUND_DSP_WRITE."
+  },
+  "servers": [
+    {
+      "url": "http://{host}:{port}",
+      "description": "pisound service",
+      "variables": {
+        "host": { "default": "localhost" },
+        "port": { "default": "3105" }
+      }
+    }
+  ],
+  "tags": [
+    { "name": "core", "description": "Health, probe, status, profiles, events and this document." },
+    { "name": "mics", "description": "Microphone channels and mic groups (older direct-write endpoints, see the known gap)." },
+    { "name": "mixes", "description": "Audio mixes (sali, striimi, webradio) and channel sends. Older direct-write endpoints." },
+    { "name": "presets", "description": "Routing presets and reset. Zone pa: proposed, then confirmed through the gate." },
+    { "name": "dsp-read", "description": "Read-only DSP views from the value cache and the point catalog. Never sends to the DSP." },
+    { "name": "dsp-write", "description": "DSP change gate: proposals, confirmation and the audit log. Gated by PISOUND_DSP_WRITE." }
+  ],
+  "paths": {
+    "/health": {
+      "get": {
+        "tags": ["core"],
+        "operationId": "getHealth",
+        "summary": "Service health",
+        "description": "The service is ok even when the DSP is offline (the AV system is often off). status is degraded only when the DSP is neither connected nor simulated.",
+        "responses": {
+          "200": {
+            "description": "Health",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Health" } } }
+          }
+        }
+      }
+    },
+    "/api/v1/openapi.json": {
+      "get": {
+        "tags": ["core"],
+        "operationId": "getOpenApi",
+        "summary": "This OpenAPI document",
+        "description": "Returns docs/openapi.json as shipped with the service.",
+        "responses": {
+          "200": {
+            "description": "OpenAPI 3.1 document",
+            "content": { "application/json": { "schema": { "type": "object", "description": "OpenAPI 3.1 document" } } }
+          },
+          "503": {
+            "description": "docs/openapi.json could not be read at startup",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } }
+          }
+        }
+      }
+    },
+    "/api/v1/probe": {
+      "get": {
+        "tags": ["core"],
+        "operationId": "probeGet",
+        "summary": "Active probe of the DSP, gateway and telemetry",
+        "parameters": [
+          { "name": "gateway", "in": "query", "required": false, "schema": { "type": "string", "format": "uri" }, "description": "Gateway base URL to probe (default PISOUND_GATEWAY_HTTP_URL or http://127.0.0.1:3100)." },
+          { "name": "timeoutMs", "in": "query", "required": false, "schema": { "type": "integer", "minimum": 1 } }
+        ],
+        "responses": {
+          "200": {
+            "description": "Probe result",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Probe" } } }
+          }
+        }
+      },
+      "post": {
+        "tags": ["core"],
+        "operationId": "probePost",
+        "summary": "Active probe (same as GET)",
+        "parameters": [
+          { "name": "gateway", "in": "query", "required": false, "schema": { "type": "string", "format": "uri" } },
+          { "name": "timeoutMs", "in": "query", "required": false, "schema": { "type": "integer", "minimum": 1 } }
+        ],
+        "responses": {
+          "200": {
+            "description": "Probe result",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Probe" } } }
+          }
+        }
+      }
+    },
+    "/api/v1/status": {
+      "get": {
+        "tags": ["core"],
+        "operationId": "getStatus",
+        "summary": "Full system snapshot",
+        "responses": {
+          "200": {
+            "description": "Snapshot of channels, mixes, presets and DSP health",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Status" } } }
+          }
+        }
+      }
+    },
+    "/api/v1/profiles": {
+      "get": {
+        "tags": ["core"],
+        "operationId": "listProfiles",
+        "summary": "Input profiles",
+        "responses": {
+          "200": {
+            "description": "Profiles",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": ["profiles"],
+                  "properties": { "profiles": { "type": "array", "items": { "type": "object", "additionalProperties": true } } }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/events": {
+      "get": {
+        "tags": ["core"],
+        "operationId": "streamEvents",
+        "summary": "Server-Sent Events stream",
+        "description": "Sends an initial snapshot event, then one event per change. Event names: snapshot (data: Status), mic_change (data: Channel), preset_change, bulk_change, mix_master_change (data: MixMasterState), mix_channel_change, dsp_value (data: DspValue, live DSP reads).",
+        "responses": {
+          "200": {
+            "description": "text/event-stream",
+            "content": { "text/event-stream": { "schema": { "type": "string" } } }
+          }
+        }
+      }
+    },
+    "/api/v1/mics": {
+      "get": {
+        "tags": ["mics"],
+        "operationId": "listMics",
+        "summary": "List microphone channels",
+        "parameters": [
+          { "name": "group", "in": "query", "required": false, "schema": { "$ref": "#/components/schemas/MicGroup" } },
+          { "name": "wireless", "in": "query", "required": false, "schema": { "type": "string", "enum": ["true", "false"] } }
+        ],
+        "responses": {
+          "200": {
+            "description": "Channels",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": ["count", "channels"],
+                  "properties": {
+                    "count": { "type": "integer" },
+                    "channels": { "type": "array", "items": { "$ref": "#/components/schemas/Channel" } }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/mics/{id}": {
+      "get": {
+        "tags": ["mics"],
+        "operationId": "getMic",
+        "summary": "Single microphone channel",
+        "parameters": [{ "$ref": "#/components/parameters/MicId" }],
+        "responses": {
+          "200": { "description": "Channel", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Channel" } } } },
+          "404": { "$ref": "#/components/responses/NotFound" }
+        }
+      }
+    },
+    "/api/v1/mics/{id}/state": {
+      "post": {
+        "tags": ["mics"],
+        "operationId": "setMicState",
+        "summary": "Mute or unmute a microphone (direct write, see known gap)",
+        "parameters": [{ "$ref": "#/components/parameters/MicId" }],
+        "requestBody": { "required": true, "content": { "application/json": { "schema": { "type": "object", "required": ["on"], "properties": { "on": { "type": "boolean" } } } } } },
+        "responses": {
+          "200": { "description": "Updated channel", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ChannelResult" } } } },
+          "400": { "$ref": "#/components/responses/BadRequest" },
+          "404": { "$ref": "#/components/responses/NotFound" }
+        }
+      }
+    },
+    "/api/v1/mics/{id}/toggle": {
+      "post": {
+        "tags": ["mics"],
+        "operationId": "toggleMic",
+        "summary": "Toggle a microphone on or off (direct write, see known gap)",
+        "parameters": [{ "$ref": "#/components/parameters/MicId" }],
+        "responses": {
+          "200": { "description": "Updated channel", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ChannelResult" } } } },
+          "404": { "$ref": "#/components/responses/NotFound" }
+        }
+      }
+    },
+    "/api/v1/mics/{id}/solo": {
+      "post": {
+        "tags": ["mics"],
+        "operationId": "soloMic",
+        "summary": "Solo a wireless microphone (mutes the other wireless mics; direct write, see known gap)",
+        "parameters": [{ "$ref": "#/components/parameters/MicId" }],
+        "responses": {
+          "200": {
+            "description": "Soloed channel",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": ["ok", "solo", "channel"],
+                  "properties": { "ok": { "type": "boolean" }, "solo": { "type": "string" }, "channel": { "$ref": "#/components/schemas/Channel" } }
+                }
+              }
+            }
+          },
+          "404": { "$ref": "#/components/responses/NotFound" }
+        }
+      }
+    },
+    "/api/v1/mics/{id}/volume": {
+      "post": {
+        "tags": ["mics"],
+        "operationId": "setMicVolume",
+        "summary": "Set the fader of a microphone (direct write, see known gap)",
+        "parameters": [{ "$ref": "#/components/parameters/MicId" }],
+        "requestBody": { "required": true, "content": { "application/json": { "schema": { "type": "object", "required": ["volumePercent"], "properties": { "volumePercent": { "type": "number", "minimum": 0, "maximum": 100 } } } } } },
+        "responses": {
+          "200": { "description": "Updated channel", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ChannelResult" } } } },
+          "400": { "$ref": "#/components/responses/BadRequest" },
+          "404": { "$ref": "#/components/responses/NotFound" }
+        }
+      }
+    },
+    "/api/v1/mics/{id}/profile": {
+      "post": {
+        "tags": ["mics"],
+        "operationId": "setMicProfile",
+        "summary": "Assign an input profile to a microphone (direct write, see known gap)",
+        "parameters": [{ "$ref": "#/components/parameters/MicId" }],
+        "requestBody": { "required": true, "content": { "application/json": { "schema": { "type": "object", "required": ["profile"], "properties": { "profile": { "$ref": "#/components/schemas/InputProfileId" } } } } } },
+        "responses": {
+          "200": { "description": "Updated channel", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ChannelResult" } } } },
+          "400": { "$ref": "#/components/responses/BadRequest" }
+        }
+      }
+    },
+    "/api/v1/mics/{id}/agc": {
+      "get": {
+        "tags": ["mics"],
+        "operationId": "getMicAgc",
+        "summary": "AGC settings of a microphone",
+        "parameters": [{ "$ref": "#/components/parameters/MicId" }],
+        "responses": {
+          "200": {
+            "description": "AGC",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": ["id", "name", "agc"],
+                  "properties": { "id": { "type": "string" }, "name": { "type": "string" }, "agc": { "$ref": "#/components/schemas/AgcConfig" } }
+                }
+              }
+            }
+          },
+          "404": { "$ref": "#/components/responses/NotFound" }
+        }
+      },
+      "post": {
+        "tags": ["mics"],
+        "operationId": "setMicAgc",
+        "summary": "Change AGC settings (agc-pi runs a 100 ms loop; direct write, see known gap)",
+        "parameters": [{ "$ref": "#/components/parameters/MicId" }],
+        "requestBody": { "required": true, "content": { "application/json": { "schema": { "$ref": "#/components/schemas/AgcConfigPatch" } } } },
+        "responses": {
+          "200": {
+            "description": "Updated AGC",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": ["ok", "id", "agc"],
+                  "properties": { "ok": { "type": "boolean" }, "id": { "type": "string" }, "agc": { "$ref": "#/components/schemas/AgcConfig" } }
+                }
+              }
+            }
+          },
+          "400": { "$ref": "#/components/responses/BadRequest" }
+        }
+      }
+    },
+    "/api/v1/mics/{id}/eq": {
+      "get": {
+        "tags": ["mics"],
+        "operationId": "getMicEq",
+        "summary": "EQ settings of a microphone",
+        "parameters": [{ "$ref": "#/components/parameters/MicId" }],
+        "responses": {
+          "200": {
+            "description": "EQ",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": ["id", "name", "eq"],
+                  "properties": { "id": { "type": "string" }, "name": { "type": "string" }, "eq": { "$ref": "#/components/schemas/ChannelEq" } }
+                }
+              }
+            }
+          },
+          "404": { "$ref": "#/components/responses/NotFound" }
+        }
+      },
+      "post": {
+        "tags": ["mics"],
+        "operationId": "setMicEq",
+        "summary": "Change EQ of a microphone (direct write, see known gap)",
+        "parameters": [{ "$ref": "#/components/parameters/MicId" }],
+        "requestBody": { "required": true, "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ChannelEqPatch" } } } },
+        "responses": {
+          "200": {
+            "description": "Updated EQ",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": ["ok", "id", "eq"],
+                  "properties": { "ok": { "type": "boolean" }, "id": { "type": "string" }, "eq": { "$ref": "#/components/schemas/ChannelEq" } }
+                }
+              }
+            }
+          },
+          "400": { "$ref": "#/components/responses/BadRequest" }
+        }
+      }
+    },
+    "/api/v1/mics/{id}/meter": {
+      "post": {
+        "tags": ["mics"],
+        "operationId": "setMicMeter",
+        "summary": "Update the live meter of a microphone (from telemetry ingestion)",
+        "parameters": [{ "$ref": "#/components/parameters/MicId" }],
+        "requestBody": { "required": true, "content": { "application/json": { "schema": { "type": "object", "required": ["peakDbfs"], "properties": { "peakDbfs": { "type": "number", "minimum": -80, "maximum": 0 } } } } } },
+        "responses": {
+          "200": {
+            "description": "Stored meter value",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": ["ok", "id", "peakDbfs"],
+                  "properties": { "ok": { "type": "boolean" }, "id": { "type": "string" }, "peakDbfs": { "type": "number" } }
+                }
+              }
+            }
+          },
+          "400": { "$ref": "#/components/responses/BadRequest" }
+        }
+      }
+    },
+    "/api/v1/groups/{group}/mute-all": {
+      "post": {
+        "tags": ["mics"],
+        "operationId": "muteGroup",
+        "summary": "Mute a mic group (direct write, see known gap)",
+        "parameters": [{ "$ref": "#/components/parameters/Group" }],
+        "responses": {
+          "200": { "description": "Muted", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/GroupResult" } } } },
+          "400": { "$ref": "#/components/responses/BadRequest" }
+        }
+      }
+    },
+    "/api/v1/groups/{group}/unmute-all": {
+      "post": {
+        "tags": ["mics"],
+        "operationId": "unmuteGroup",
+        "summary": "Unmute a mic group (direct write, see known gap)",
+        "parameters": [{ "$ref": "#/components/parameters/Group" }],
+        "responses": {
+          "200": { "description": "Unmuted", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/GroupResult" } } } },
+          "400": { "$ref": "#/components/responses/BadRequest" }
+        }
+      }
+    },
+    "/api/v1/presets/{preset}": {
+      "post": {
+        "tags": ["presets"],
+        "operationId": "proposePreset",
+        "summary": "Propose a routing preset recall (zone pa)",
+        "description": "Creates a gate proposal. The preset is applied only after the gate's confirmations. Preset keys: normal, mixer, open, mute, or the numeric id (0 mixer, 1 normal, 3 open, 4 mute).",
+        "parameters": [{ "name": "preset", "in": "path", "required": true, "schema": { "type": "string" }, "description": "Preset key or numeric id." }],
+        "responses": {
+          "202": { "$ref": "#/components/responses/ProposalAccepted" },
+          "400": { "$ref": "#/components/responses/BadRequest" },
+          "403": { "$ref": "#/components/responses/DspWriteDisabled" }
+        }
+      }
+    },
+    "/api/v1/reset": {
+      "post": {
+        "tags": ["presets"],
+        "operationId": "proposeReset",
+        "summary": "Propose a reset to church defaults (zone pa)",
+        "description": "Creates a gate proposal for the mixer and channel defaults. Applied only after confirmation.",
+        "responses": {
+          "202": { "$ref": "#/components/responses/ProposalAccepted" },
+          "403": { "$ref": "#/components/responses/DspWriteDisabled" }
+        }
+      }
+    },
+    "/api/v1/mixes": {
+      "get": {
+        "tags": ["mixes"],
+        "operationId": "listMixes",
+        "summary": "All mixes and their master states",
+        "responses": {
+          "200": {
+            "description": "Mixes",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": ["mixes", "masterStates"],
+                  "properties": {
+                    "mixes": { "type": "array", "items": { "$ref": "#/components/schemas/MixConfig" } },
+                    "masterStates": { "type": "array", "items": { "$ref": "#/components/schemas/MixMasterState" } }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/mixes/{mixId}": {
+      "get": {
+        "tags": ["mixes"],
+        "operationId": "getMix",
+        "summary": "One mix with every channel's send",
+        "parameters": [{ "$ref": "#/components/parameters/MixId" }],
+        "responses": {
+          "200": {
+            "description": "Mix",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": ["config", "master", "channels"],
+                  "properties": {
+                    "config": { "$ref": "#/components/schemas/MixConfig" },
+                    "master": { "$ref": "#/components/schemas/MixMasterState" },
+                    "channels": { "type": "array", "items": { "$ref": "#/components/schemas/MixChannel" } }
+                  }
+                }
+              }
+            }
+          },
+          "404": { "$ref": "#/components/responses/NotFound" }
+        }
+      }
+    },
+    "/api/v1/mixes/{mixId}/master/volume": {
+      "post": {
+        "tags": ["mixes"],
+        "operationId": "setMixMasterVolume",
+        "summary": "Set a mix master level (direct write, see known gap)",
+        "description": "For sali this moves the Mic Mixer main fader (Obj 260 param 20000), not the Saarnatuoli channel and not the final PA sum (P72).",
+        "parameters": [{ "$ref": "#/components/parameters/MixId" }],
+        "requestBody": { "required": true, "content": { "application/json": { "schema": { "type": "object", "required": ["volumePercent"], "properties": { "volumePercent": { "type": "number", "minimum": 0, "maximum": 100 } } } } } },
+        "responses": {
+          "200": { "description": "Master", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/MixMasterResult" } } } },
+          "400": { "$ref": "#/components/responses/BadRequest" }
+        }
+      }
+    },
+    "/api/v1/mixes/{mixId}/master/mute": {
+      "post": {
+        "tags": ["mixes"],
+        "operationId": "setMixMasterMute",
+        "summary": "Mute or unmute a mix master (direct write, see known gap)",
+        "description": "striimi has no master mute (the P71 router has no output mute): always 409 no_master_mute, nothing is sent.",
+        "parameters": [{ "$ref": "#/components/parameters/MixId" }],
+        "requestBody": { "required": true, "content": { "application/json": { "schema": { "type": "object", "required": ["muted"], "properties": { "muted": { "type": "boolean" } } } } } },
+        "responses": {
+          "200": { "description": "Master", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/MixMasterResult" } } } },
+          "400": { "$ref": "#/components/responses/BadRequest" },
+          "409": {
+            "description": "The mix has no master mute (error no_master_mute)",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } }
+          }
+        }
+      }
+    },
+    "/api/v1/mixes/{mixId}/channels/{channelId}": {
+      "post": {
+        "tags": ["mixes"],
+        "operationId": "setMixChannel",
+        "summary": "Set a channel send in a mix (direct write, see known gap)",
+        "parameters": [{ "$ref": "#/components/parameters/MixId" }, { "$ref": "#/components/parameters/ChannelId" }],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "enabled": { "type": "boolean" },
+                  "volumePercent": { "type": "number", "minimum": 0, "maximum": 100 }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Updated send",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": ["ok", "mixId", "channelId", "send"],
+                  "properties": {
+                    "ok": { "type": "boolean" },
+                    "mixId": { "type": "string" },
+                    "channelId": { "type": "string" },
+                    "send": { "$ref": "#/components/schemas/ChannelMixSend" }
+                  }
+                }
+              }
+            }
+          },
+          "400": { "$ref": "#/components/responses/BadRequest" }
+        }
+      }
+    },
+    "/api/v1/mixes/{mixId}/channels/{channelId}/toggle": {
+      "post": {
+        "tags": ["mixes"],
+        "operationId": "toggleMixChannel",
+        "summary": "Toggle a channel send in a mix (direct write, see known gap)",
+        "parameters": [{ "$ref": "#/components/parameters/MixId" }, { "$ref": "#/components/parameters/ChannelId" }],
+        "responses": {
+          "200": {
+            "description": "Updated send",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": ["ok", "mixId", "channelId", "send"],
+                  "properties": {
+                    "ok": { "type": "boolean" },
+                    "mixId": { "type": "string" },
+                    "channelId": { "type": "string" },
+                    "send": { "$ref": "#/components/schemas/ChannelMixSend" }
+                  }
+                }
+              }
+            }
+          },
+          "400": { "$ref": "#/components/responses/BadRequest" }
+        }
+      }
+    },
+    "/api/v1/dsp/points": {
+      "get": {
+        "tags": ["dsp-read"],
+        "operationId": "listDspPoints",
+        "summary": "DSP point catalog",
+        "parameters": [
+          { "name": "zone", "in": "query", "required": false, "schema": { "$ref": "#/components/schemas/DspZone" } },
+          { "name": "writable", "in": "query", "required": false, "schema": { "type": "string", "enum": ["true", "false"] } }
+        ],
+        "responses": {
+          "200": {
+            "description": "Points in catalog order",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": ["points"],
+                  "properties": { "points": { "type": "array", "items": { "$ref": "#/components/schemas/DspPoint" } } }
+                }
+              }
+            }
+          },
+          "400": { "$ref": "#/components/responses/BadRequest" }
+        }
+      }
+    },
+    "/api/v1/dsp/values": {
+      "get": {
+        "tags": ["dsp-read"],
+        "operationId": "getDspValues",
+        "summary": "Every cached DSP value",
+        "description": "Values come from read subscriptions (PISOUND_DSP_READ). A value is null until read.",
+        "responses": {
+          "200": {
+            "description": "Cached values",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": ["values", "at"],
+                  "properties": {
+                    "values": { "type": "array", "items": { "$ref": "#/components/schemas/DspValue" } },
+                    "at": { "type": "string", "format": "date-time" }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/dsp/router": {
+      "get": {
+        "tags": ["dsp-read"],
+        "operationId": "getDspRouter",
+        "summary": "P71 router 14 x 14 matrix",
+        "responses": {
+          "200": {
+            "description": "Full matrix. on and gainDb are null until read.",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/RouterView" } } }
+          }
+        }
+      }
+    },
+    "/api/v1/dsp/outputs": {
+      "get": {
+        "tags": ["dsp-read"],
+        "operationId": "getDspOutputs",
+        "summary": "Named PA, stream and radio outputs",
+        "responses": {
+          "200": {
+            "description": "Outputs and mixer main faders",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/OutputsView" } } }
+          }
+        }
+      }
+    },
+    "/api/v1/dsp/changes": {
+      "get": {
+        "tags": ["dsp-write"],
+        "operationId": "listDspChanges",
+        "summary": "Gate proposals (newest first) and audit log",
+        "responses": {
+          "200": {
+            "description": "Proposals and audit",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ChangesList" } } }
+          }
+        }
+      },
+      "post": {
+        "tags": ["dsp-write"],
+        "operationId": "proposePointChanges",
+        "summary": "Propose point changes (gated)",
+        "description": "Only writable points are accepted. Returns a proposal; nothing is sent. Values: dB for gain points, Hz for frequency points, boolean for mute, on/off and bypass points.",
+        "requestBody": { "required": true, "content": { "application/json": { "schema": { "$ref": "#/components/schemas/PointChangesBody" } } } },
+        "responses": {
+          "202": { "$ref": "#/components/responses/ProposalAccepted" },
+          "400": { "$ref": "#/components/responses/BadRequest" },
+          "403": { "$ref": "#/components/responses/DspWriteDisabled" },
+          "404": { "$ref": "#/components/responses/NotFound" }
+        }
+      }
+    },
+    "/api/v1/dsp/changes/{id}/confirm": {
+      "post": {
+        "tags": ["dsp-write"],
+        "operationId": "confirmDspChange",
+        "summary": "Confirm a proposal (step 1 or 2)",
+        "description": "Step 1 records the first confirmation; a zone pa change needs a second one (step 2). The final step must always carry restatementHash, the hash returned with the proposal (after step 1 it is also in the proposal). Packets are sent only after the final step succeeds.",
+        "parameters": [{ "name": "id", "in": "path", "required": true, "schema": { "type": "string" }, "description": "changeId of the proposal." }],
+        "requestBody": { "required": true, "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ConfirmBody" } } } },
+        "responses": {
+          "200": {
+            "description": "Confirmation recorded (or applied, when final)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": ["ok", "proposal"],
+                  "properties": { "ok": { "type": "boolean" }, "proposal": { "$ref": "#/components/schemas/DspProposal" } }
+                }
+              }
+            }
+          },
+          "400": { "$ref": "#/components/responses/BadRequest" },
+          "403": { "$ref": "#/components/responses/DspWriteDisabled" },
+          "404": { "$ref": "#/components/responses/NotFound" },
+          "409": {
+            "description": "wrong_step, hash_mismatch or already_applied",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } }
+          },
+          "410": {
+            "description": "The proposal expired (5 minutes after proposal)",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } }
+          },
+          "500": {
+            "description": "send_failed: the DSP write could not be sent",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } }
+          }
+        }
+      }
+    },
+    "/api/v1/dsp/sakasti": {
+      "get": {
+        "tags": ["dsp-read"],
+        "operationId": "getDspSakasti",
+        "summary": "Sakasti/Seimi output: gain, mute, HPF and EQ",
+        "responses": {
+          "200": {
+            "description": "Sakasti view",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/SakastiView" } } }
+          }
+        }
+      },
+      "post": {
+        "tags": ["dsp-write"],
+        "operationId": "proposeSakasti",
+        "summary": "Propose Sakasti/Seimi changes (gated, zone sakasti)",
+        "description": "Convenience proposer. Builds point changes for sakasti.gain, sakasti.mute, sakasti.hpf.* and sakasti.eq.bN.*. Needs one confirmation.",
+        "requestBody": { "required": true, "content": { "application/json": { "schema": { "$ref": "#/components/schemas/SakastiBody" } } } },
+        "responses": {
+          "202": { "$ref": "#/components/responses/ProposalAccepted" },
+          "400": { "$ref": "#/components/responses/BadRequest" },
+          "403": { "$ref": "#/components/responses/DspWriteDisabled" }
+        }
+      }
+    },
+    "/api/v1/dsp/router/{in}/{out}": {
+      "post": {
+        "tags": ["dsp-write"],
+        "operationId": "proposeRouterCrosspoint",
+        "summary": "Propose a router crosspoint change (gated)",
+        "description": "Crosspoint in (input 1..14) into out (output 1..14). Zone follows the output: out 1-3, 5-11 are pa (two confirmations), out 4 is sakasti, out 12 radio, out 13-14 stream.",
+        "parameters": [
+          { "name": "in", "in": "path", "required": true, "schema": { "type": "integer", "minimum": 1, "maximum": 14 } },
+          { "name": "out", "in": "path", "required": true, "schema": { "type": "integer", "minimum": 1, "maximum": 14 } }
+        ],
+        "requestBody": { "required": true, "content": { "application/json": { "schema": { "$ref": "#/components/schemas/RouterBody" } } } },
+        "responses": {
+          "202": { "$ref": "#/components/responses/ProposalAccepted" },
+          "400": { "$ref": "#/components/responses/BadRequest" },
+          "403": { "$ref": "#/components/responses/DspWriteDisabled" }
+        }
+      }
+    },
+    "/api/v1/dsp/inputs/video": {
+      "get": {
+        "tags": ["dsp-read"],
+        "operationId": "getDspVideoInputs",
+        "summary": "VideoMix L/R inputs (card C channels 3 and 4)",
+        "responses": {
+          "200": {
+            "description": "Video inputs",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/VideoInputsView" } } }
+          }
+        }
+      },
+      "post": {
+        "tags": ["dsp-write"],
+        "operationId": "proposeVideoInputs",
+        "summary": "Propose VideoMix L/R gain or mute changes (gated, zone input)",
+        "requestBody": { "required": true, "content": { "application/json": { "schema": { "$ref": "#/components/schemas/VideoBody" } } } },
+        "responses": {
+          "202": { "$ref": "#/components/responses/ProposalAccepted" },
+          "400": { "$ref": "#/components/responses/BadRequest" },
+          "403": { "$ref": "#/components/responses/DspWriteDisabled" }
+        }
+      }
+    }
+  },
+  "components": {
+    "parameters": {
+      "MicId": { "name": "id", "in": "path", "required": true, "schema": { "type": "string" }, "description": "Channel id, e.g. kapula1, madonna3, wired4." },
+      "Group": { "name": "group", "in": "path", "required": true, "schema": { "$ref": "#/components/schemas/MicGroupAction" } },
+      "MixId": { "name": "mixId", "in": "path", "required": true, "schema": { "type": "string" }, "description": "Mix id: sali, striimi or webradio." },
+      "ChannelId": { "name": "channelId", "in": "path", "required": true, "schema": { "type": "string" }, "description": "Channel id, e.g. kapula1, madonna3, wired4." }
+    },
+    "responses": {
+      "BadRequest": {
+        "description": "Bad request: missing or wrong field, unknown value or bad body",
+        "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } }
+      },
+      "NotFound": {
+        "description": "Unknown id (channel, mix, proposal or point)",
+        "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } }
+      },
+      "ProposalAccepted": {
+        "description": "Proposal created. Nothing has been sent to the DSP. Confirm it through POST /api/v1/dsp/changes/{id}/confirm.",
+        "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ProposalAccepted" } } }
+      },
+      "DspWriteDisabled": {
+        "description": "PISOUND_DSP_WRITE is off (error dsp_write_disabled). Nothing is proposed or sent.",
+        "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } }
+      }
+    },
+    "schemas": {
+      "Error": {
+        "type": "object",
+        "required": ["error"],
+        "properties": {
+          "error": { "type": "string", "description": "Machine-readable code, e.g. dsp_write_disabled, bad_value, no_master_mute." },
+          "message": { "type": "string" }
+        }
+      },
+      "Health": {
+        "type": "object",
+        "required": ["status", "service", "dsp", "mode", "soundweb", "telemetry", "activeMics", "timestamp"],
+        "properties": {
+          "status": { "type": "string", "enum": ["ok", "degraded"] },
+          "service": { "type": "string", "const": "pisound" },
+          "dsp": { "type": "object", "required": ["status", "mode"], "properties": { "status": { "type": "string" }, "mode": { "type": "string" } }, "additionalProperties": true },
+          "mode": { "type": "string", "enum": ["simulation", "production"] },
+          "soundweb": { "type": "object", "properties": { "status": { "type": "string" }, "host": { "type": "string" }, "port": { "type": "integer" } } },
+          "telemetry": { "type": "object", "properties": { "running": { "type": "boolean" }, "host": { "type": "string" }, "port": { "type": "integer" } } },
+          "activeMics": { "type": "object", "properties": { "wireless": { "type": "integer" }, "wired": { "type": "integer" }, "total": { "type": "integer" } } },
+          "timestamp": { "type": "string", "format": "date-time" }
+        }
+      },
+      "Probe": {
+        "type": "object",
+        "description": "Result of the active probe: DSP socket, gateway and telemetry reachability. Also carries telemetry.running/host/port.",
+        "additionalProperties": true
+      },
+      "Status": {
+        "type": "object",
+        "description": "Snapshot from manager.getSnapshot(): channels, presets, profiles, AGC and DSP health.",
+        "properties": {
+          "channels": { "type": "array", "items": { "$ref": "#/components/schemas/Channel" } }
+        },
+        "additionalProperties": true
+      },
+      "MicGroup": { "type": "string", "enum": ["handheld", "madonna", "wired"] },
+      "MicGroupAction": { "type": "string", "enum": ["handheld", "madonna", "wired", "wireless", "all"] },
+      "InputProfileId": {
+        "type": "string",
+        "enum": ["speech", "vocal", "guitar", "piano", "choir", "organ", "drums", "ambient", "custom"]
+      },
+      "Channel": {
+        "type": "object",
+        "required": ["id", "name", "group", "isWireless", "isOn", "volumePercent", "profile", "mixes"],
+        "properties": {
+          "id": { "type": "string" },
+          "name": { "type": "string" },
+          "role": { "type": "string" },
+          "group": { "$ref": "#/components/schemas/MicGroup" },
+          "channelIndex": { "type": "integer" },
+          "isWireless": { "type": "boolean" },
+          "isOn": { "type": "boolean", "description": "true = unmuted" },
+          "volumePercent": { "type": "number" },
+          "baseVolumePercent": { "type": "number" },
+          "profile": { "$ref": "#/components/schemas/InputProfileId" },
+          "signalPresent": { "type": "boolean" },
+          "peakDbfs": { "type": "number" },
+          "lastChangedAt": { "type": "string", "format": "date-time" },
+          "eq": { "$ref": "#/components/schemas/ChannelEq" },
+          "agc": { "$ref": "#/components/schemas/AgcConfig" },
+          "mixes": { "type": "object", "additionalProperties": { "$ref": "#/components/schemas/ChannelMixSend" } }
+        }
+      },
+      "ChannelResult": {
+        "type": "object",
+        "required": ["ok", "channel"],
+        "properties": { "ok": { "type": "boolean" }, "channel": { "$ref": "#/components/schemas/Channel" } }
+      },
+      "GroupResult": {
+        "type": "object",
+        "required": ["ok", "group", "action"],
+        "properties": {
+          "ok": { "type": "boolean" },
+          "group": { "type": "string" },
+          "action": { "type": "string", "enum": ["muted_all", "unmuted_all"] }
+        }
+      },
+      "ChannelEq": {
+        "type": "object",
+        "properties": {
+          "hpfEnabled": { "type": "boolean" },
+          "hpfHz": { "type": "number", "description": "40 to 100 Hz typical" },
+          "lowDb": { "type": "number", "minimum": -12, "maximum": 12 },
+          "midHz": { "type": "number", "description": "800 to 3500 Hz typical" },
+          "midDb": { "type": "number", "minimum": -12, "maximum": 12 },
+          "highDb": { "type": "number", "minimum": -12, "maximum": 12 },
+          "isBypassed": { "type": "boolean" }
+        }
+      },
+      "ChannelEqPatch": {
+        "type": "object",
+        "description": "Any subset of ChannelEq.",
+        "additionalProperties": false,
+        "properties": {
+          "hpfEnabled": { "type": "boolean" },
+          "hpfHz": { "type": "number" },
+          "lowDb": { "type": "number" },
+          "midHz": { "type": "number" },
+          "midDb": { "type": "number" },
+          "highDb": { "type": "number" },
+          "isBypassed": { "type": "boolean" }
+        }
+      },
+      "AgcConfig": {
+        "type": "object",
+        "required": ["mode"],
+        "properties": {
+          "mode": { "type": "string", "enum": ["none", "agc-pi", "agc-blu"] },
+          "targetDbfs": { "type": "number", "description": "e.g. -22" },
+          "attackTimeMs": { "type": "number" },
+          "decayTimeMs": { "type": "number" },
+          "holdTimeMs": { "type": "number" },
+          "noiseGateThresholdDbfs": { "type": "number" },
+          "maxBoostDb": { "type": "number" },
+          "maxCutDb": { "type": "number" }
+        }
+      },
+      "AgcConfigPatch": {
+        "type": "object",
+        "description": "Any subset of AgcConfig.",
+        "properties": {
+          "mode": { "type": "string", "enum": ["none", "agc-pi", "agc-blu"] },
+          "targetDbfs": { "type": "number" },
+          "attackTimeMs": { "type": "number" },
+          "decayTimeMs": { "type": "number" },
+          "holdTimeMs": { "type": "number" },
+          "noiseGateThresholdDbfs": { "type": "number" },
+          "maxBoostDb": { "type": "number" },
+          "maxCutDb": { "type": "number" }
+        },
+        "additionalProperties": false
+      },
+      "ChannelMixSend": {
+        "type": "object",
+        "required": ["enabled", "volumePercent"],
+        "properties": {
+          "enabled": { "type": "boolean" },
+          "volumePercent": { "type": "number", "minimum": 0, "maximum": 100 }
+        }
+      },
+      "MixConfig": {
+        "type": "object",
+        "required": ["id", "name", "controlType", "hasMasterFader", "defaultMasterVolume", "defaultEnabled"],
+        "properties": {
+          "id": { "type": "string" },
+          "name": { "type": "string" },
+          "controlType": { "type": "string", "enum": ["toggle", "gain"] },
+          "hasMasterFader": { "type": "boolean" },
+          "defaultMasterVolume": { "type": "number" },
+          "defaultEnabled": { "type": "boolean" },
+          "nodeId": { "type": "integer" },
+          "objectId": { "type": "array", "items": { "type": "integer" } },
+          "masterParamId": { "type": "integer" },
+          "masterMuteParamId": { "type": "integer", "description": "Absent when the mix has no master mute (striimi)." },
+          "note": { "type": "string" }
+        }
+      },
+      "MixMasterState": {
+        "type": "object",
+        "required": ["id", "name", "controlType", "volumePercent", "isMuted"],
+        "properties": {
+          "id": { "type": "string" },
+          "name": { "type": "string" },
+          "controlType": { "type": "string", "enum": ["toggle", "gain"] },
+          "volumePercent": { "type": "number", "minimum": 0, "maximum": 100 },
+          "isMuted": { "type": "boolean" }
+        }
+      },
+      "MixMasterResult": {
+        "type": "object",
+        "required": ["ok", "mixId", "master"],
+        "properties": {
+          "ok": { "type": "boolean" },
+          "mixId": { "type": "string" },
+          "master": { "$ref": "#/components/schemas/MixMasterState" }
+        }
+      },
+      "MixChannel": {
+        "type": "object",
+        "required": ["id", "name", "role", "group", "channelIndex", "send", "peakDbfs"],
+        "properties": {
+          "id": { "type": "string" },
+          "name": { "type": "string" },
+          "role": { "type": "string" },
+          "group": { "$ref": "#/components/schemas/MicGroup" },
+          "channelIndex": { "type": "integer" },
+          "send": { "$ref": "#/components/schemas/ChannelMixSend" },
+          "peakDbfs": { "type": "number" }
+        }
+      },
+      "DspZone": { "type": "string", "enum": ["pa", "sakasti", "stream", "radio", "input", "meter"] },
+      "DspKind": {
+        "type": "string",
+        "enum": ["gain", "mute", "onoff", "frequency", "boostcut", "width", "bypass", "meter", "delay", "polarity"]
+      },
+      "DspPoint": {
+        "type": "object",
+        "required": ["id", "label", "objectAddress", "paramId", "kind", "zone", "writable", "verified"],
+        "properties": {
+          "id": { "type": "string", "description": "Stable id, e.g. sakasti.gain, router.in3.out1.on, card.c.ch3.gain." },
+          "label": { "type": "string" },
+          "objectAddress": { "type": "integer", "description": "Object Address (decimal). On the wire: 3 bytes big-endian." },
+          "paramId": { "type": "integer" },
+          "kind": { "$ref": "#/components/schemas/DspKind" },
+          "zone": { "$ref": "#/components/schemas/DspZone" },
+          "writable": { "type": "boolean" },
+          "verified": { "type": "boolean", "description": "false until a live read confirms the scaling." }
+        }
+      },
+      "DspValue": {
+        "type": "object",
+        "required": ["pointId", "value", "at"],
+        "properties": {
+          "pointId": { "type": "string" },
+          "raw": { "type": "number", "description": "Raw London DI value, when read." },
+          "percent": { "type": "number", "description": "Percent value, when read." },
+          "value": {
+            "oneOf": [{ "type": "number" }, { "type": "boolean" }, { "type": "null" }],
+            "description": "Decoded: gain and meter in dB, frequency in Hz, mute/onoff/bypass/polarity boolean, others raw. null when unread."
+          },
+          "at": { "type": "string", "format": "date-time" }
+        }
+      },
+      "RouterView": {
+        "type": "object",
+        "required": ["inputs", "outputs", "crosspoints"],
+        "properties": {
+          "inputs": { "type": "array", "items": { "type": "object", "required": ["n", "name"], "properties": { "n": { "type": "integer" }, "name": { "type": "string" } } } },
+          "outputs": { "type": "array", "items": { "type": "object", "required": ["n", "name", "zone"], "properties": { "n": { "type": "integer" }, "name": { "type": "string" }, "zone": { "$ref": "#/components/schemas/DspZone" } } } },
+          "crosspoints": {
+            "type": "array",
+            "description": "196 entries (14 x 14).",
+            "items": {
+              "type": "object",
+              "required": ["in", "inName", "out", "outName", "zone", "on", "gainDb"],
+              "properties": {
+                "in": { "type": "integer" },
+                "inName": { "type": "string" },
+                "out": { "type": "integer" },
+                "outName": { "type": "string" },
+                "zone": { "$ref": "#/components/schemas/DspZone" },
+                "on": { "type": ["boolean", "null"] },
+                "gainDb": { "type": ["number", "null"] }
+              }
+            }
+          }
+        }
+      },
+      "OutputsView": {
+        "type": "object",
+        "required": ["outputs", "mixerMains"],
+        "properties": {
+          "outputs": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": ["id", "name", "zone", "sources"],
+              "properties": {
+                "id": { "type": "string" },
+                "name": { "type": "string" },
+                "zone": { "$ref": "#/components/schemas/DspZone" },
+                "gainDb": { "type": ["number", "null"] },
+                "muted": { "type": ["boolean", "null"] },
+                "gainMuted": { "type": ["boolean", "null"], "description": "Sakasti gain-stage mute (P73), separate from the card mute." },
+                "masterGainDb": { "type": ["number", "null"], "description": "P72 master gain (Main L and R)." },
+                "meterDb": { "type": ["number", "null"] },
+                "delayRaw": { "type": ["number", "null"], "description": "Raw delay value, scaling unverified." },
+                "sources": { "type": ["array", "null"], "items": { "type": "string" }, "description": "Router inputs switched on into this output. null until every crosspoint is read." }
+              }
+            }
+          },
+          "mixerMains": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": ["id", "label", "routerInput", "gainDb", "muted"],
+              "properties": {
+                "id": { "type": "string" },
+                "label": { "type": "string" },
+                "routerInput": { "type": "integer" },
+                "gainDb": { "type": ["number", "null"] },
+                "muted": { "type": ["boolean", "null"] }
+              }
+            }
+          }
+        }
+      },
+      "SakastiView": {
+        "type": "object",
+        "required": ["gainDb", "muted", "hpf", "eq", "note"],
+        "properties": {
+          "gainDb": { "type": ["number", "null"] },
+          "muted": { "type": ["boolean", "null"] },
+          "hpf": {
+            "type": "object",
+            "properties": { "bypass": { "type": ["boolean", "null"] }, "frequencyHz": { "type": ["number", "null"] } }
+          },
+          "eq": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "band": { "type": "integer" },
+                "bypass": { "type": ["boolean", "null"] },
+                "frequencyHz": { "type": ["number", "null"] },
+                "boostCutRaw": { "type": ["number", "null"] },
+                "widthRaw": { "type": ["number", "null"] }
+              }
+            }
+          },
+          "note": { "type": "string", "description": "DSP out 4 is shared by sakasti and toimituskappeli." }
+        }
+      },
+      "VideoInputsView": {
+        "type": "object",
+        "required": ["left", "right"],
+        "properties": {
+          "left": { "$ref": "#/components/schemas/VideoChannel" },
+          "right": { "$ref": "#/components/schemas/VideoChannel" }
+        }
+      },
+      "VideoChannel": {
+        "type": "object",
+        "required": ["gainDb", "muted", "meterDb"],
+        "properties": {
+          "gainDb": { "type": ["number", "null"] },
+          "muted": { "type": ["boolean", "null"] },
+          "meterDb": { "type": ["number", "null"] }
+        }
+      },
+      "ProposalItem": {
+        "type": "object",
+        "required": ["kind", "label", "zone"],
+        "properties": {
+          "kind": { "type": "string", "enum": ["point", "preset", "reset"] },
+          "label": { "type": "string" },
+          "zone": { "$ref": "#/components/schemas/DspZone" },
+          "pointId": { "type": "string" },
+          "presetId": { "type": "integer" },
+          "value": { "oneOf": [{ "type": "number" }, { "type": "boolean" }] }
+        }
+      },
+      "DspProposal": {
+        "type": "object",
+        "required": ["changeId", "createdAt", "expiresAt", "status", "items", "zones", "requiresDoubleConfirmation", "requiredConfirmations", "confirmationsDone", "restatement", "restatementHash"],
+        "properties": {
+          "changeId": { "type": "string" },
+          "createdAt": { "type": "string", "format": "date-time" },
+          "expiresAt": { "type": "string", "format": "date-time", "description": "5 minutes after creation." },
+          "status": { "type": "string", "enum": ["pending", "applied", "expired", "failed"] },
+          "items": { "type": "array", "items": { "$ref": "#/components/schemas/ProposalItem" } },
+          "zones": { "type": "array", "items": { "$ref": "#/components/schemas/DspZone" } },
+          "requiresDoubleConfirmation": { "type": "boolean", "description": "true when any zone is pa." },
+          "requiredConfirmations": { "type": "integer", "enum": [1, 2] },
+          "confirmationsDone": { "type": "integer" },
+          "restatement": { "type": "string", "description": "Exact human text of the change (point label, from to to)." },
+          "restatementHash": { "type": "string", "description": "16 hex chars of SHA-256 of restatement. Step 2 for pa must send it back." },
+          "nextStep": { "type": "string" },
+          "appliedAt": { "type": "string", "format": "date-time" }
+        }
+      },
+      "ProposalAccepted": {
+        "type": "object",
+        "required": ["ok", "status", "proposal"],
+        "properties": {
+          "ok": { "type": "boolean", "const": true },
+          "status": { "type": "string", "const": "pending" },
+          "proposal": { "$ref": "#/components/schemas/DspProposal" }
+        }
+      },
+      "ConfirmBody": {
+        "type": "object",
+        "required": ["step"],
+        "properties": {
+          "step": { "type": "integer", "enum": [1, 2] },
+          "restatementHash": { "type": "string", "description": "Required on the final step, for every zone (for a single-confirmation change that is step 1). Must equal the proposal restatementHash." }
+        }
+      },
+      "PointValue": {
+        "oneOf": [{ "type": "number" }, { "type": "boolean" }],
+        "description": "dB for gain points, Hz for frequency points, boolean for mute, onoff and bypass points."
+      },
+      "PointChangesBody": {
+        "type": "object",
+        "required": ["changes"],
+        "properties": {
+          "changes": {
+            "type": "array",
+            "minItems": 1,
+            "items": {
+              "type": "object",
+              "required": ["point", "value"],
+              "properties": {
+                "point": { "type": "string", "description": "Writable point id, from GET /api/v1/dsp/points?writable=true." },
+                "value": { "$ref": "#/components/schemas/PointValue" }
+              }
+            }
+          }
+        }
+      },
+      "SakastiBody": {
+        "type": "object",
+        "properties": {
+          "gainDb": { "type": "number" },
+          "muted": { "type": "boolean" },
+          "hpf": {
+            "type": "object",
+            "properties": { "bypass": { "type": "boolean" }, "frequencyHz": { "type": "number" } }
+          },
+          "eq": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": ["band"],
+              "properties": {
+                "band": { "type": "integer", "minimum": 0 },
+                "bypass": { "type": "boolean" },
+                "frequencyHz": { "type": "number" },
+                "boostCutDb": { "type": "number" }
+              }
+            }
+          }
+        }
+      },
+      "RouterBody": {
+        "type": "object",
+        "properties": {
+          "on": { "type": "boolean" },
+          "gainDb": { "type": "number" }
+        }
+      },
+      "VideoBody": {
+        "type": "object",
+        "properties": {
+          "left": { "$ref": "#/components/schemas/VideoChannelPatch" },
+          "right": { "$ref": "#/components/schemas/VideoChannelPatch" }
+        }
+      },
+      "VideoChannelPatch": {
+        "type": "object",
+        "properties": {
+          "gainDb": { "type": "number" },
+          "muted": { "type": "boolean" }
+        }
+      },
+      "AuditEntry": {
+        "type": "object",
+        "required": ["at", "action", "detail"],
+        "properties": {
+          "at": { "type": "string", "format": "date-time" },
+          "changeId": { "type": "string" },
+          "action": { "type": "string", "enum": ["propose", "confirm", "apply", "reject"] },
+          "detail": { "type": "string" }
+        }
+      },
+      "ChangesList": {
+        "type": "object",
+        "required": ["mode", "changes", "audit"],
+        "properties": {
+          "mode": { "type": "string", "enum": ["off", "confirm"] },
+          "changes": { "type": "array", "items": { "$ref": "#/components/schemas/DspProposal" }, "description": "Newest first." },
+          "audit": { "type": "array", "items": { "$ref": "#/components/schemas/AuditEntry" }, "description": "Last 200 entries." }
+        }
+      }
+    }
+  }
+}
