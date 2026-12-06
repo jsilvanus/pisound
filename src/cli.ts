@@ -405,10 +405,14 @@ export async function runCli(): Promise<void> {
       console.error(`Usage: pisound preset <normal | mixer | open | mute | <number>>`);
       process.exit(1);
     }
-    const res = await fetchJson<{ ok: boolean; preset: { name: string; id: number } }>(`/api/v1/presets/${target}`, {
+    const res = await fetchJson<{ ok: boolean; status: string; proposal: { changeId: string; restatement: string; restatementHash: string; requiredConfirmations: number } }>(`/api/v1/presets/${target}`, {
       method: 'POST',
     });
-    console.log(`\x1b[32m[OK]\x1b[0m Recalled preset: \x1b[1m${res.preset.name}\x1b[0m (ID #${res.preset.id})`);
+    const p = res.proposal;
+    console.log(`\x1b[33m[PROPOSED]\x1b[0m Preset recall is NOT applied yet. Change ${p.changeId}`);
+    console.log(p.restatement);
+    console.log(`Confirmations required: ${p.requiredConfirmations}. Restatement hash: ${p.restatementHash}`);
+    console.log(`Confirm with POST /api/v1/dsp/changes/${p.changeId}/confirm {"step":1} then {"step":${p.requiredConfirmations},"restatementHash":"${p.restatementHash}"}`);
     return;
   }
 

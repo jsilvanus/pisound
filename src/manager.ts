@@ -35,8 +35,9 @@ import {
 } from './protocol/london-di.js';
 import { SoundwebClient } from './soundweb/client.js';
 import { SoundwebSimulator } from './soundweb/simulator.js';
-import { DSP_OBJECTS, DSP_POINTS, objectIdBytes } from './dsp/points.js';
+import { DSP_OBJECTS, DSP_POINTS, findPoint, objectIdBytes } from './dsp/points.js';
 import { DspValueCache } from './dsp/values.js';
+import { DspChangeGate, type DspProposal, type DspWriteMode, type DspPointValue } from './dsp/gate.js';
 
 /** Rate for the read-only DSP subscriptions (non-meter points), in ms. */
 const DSP_SUBSCRIBE_RATE_MS = 100;
@@ -56,6 +57,8 @@ export interface SoundManagerOptions {
   mixes?: AudioMixConfig[];
   initialPreset?: RoutingPresetKey;
   enableAutoPiLoop?: boolean;
+  /** Overrides PISOUND_DSP_WRITE for the DSP change gate. Default: from the environment (off). */
+  dspWriteMode?: DspWriteMode | undefined;
 }
 
 export class SoundManager extends EventEmitter {
@@ -69,6 +72,7 @@ export class SoundManager extends EventEmitter {
   private autoPiTimer: NodeJS.Timeout | null = null;
   private channelHoldTimers = new Map<string, number>();
   private readonly dspCache = new DspValueCache();
+  private readonly dspGate: DspChangeGate;
 
   constructor(options: SoundManagerOptions = {}) {
     super();
@@ -142,6 +146,14 @@ export class SoundManager extends EventEmitter {
     } else {
       this.soundweb = new SoundwebSimulator();
     }
+
+    this.dspGate = new DspChangeGate({
+      mode: options.dspWriteMode,
+      send: (packet) => {
+        this.soundweb.send(packet);
+      },
+      getCurrent: (pointId) => this.getDspPointValue(pointId),
+    });
 
     this.setupSoundwebListeners();
 
@@ -641,7 +653,48 @@ export class SoundManager extends EventEmitter {
     this.emit('bulk_change', { group, action: 'unmute' });
   }
 
-  public recallPreset(presetKeyOrId: RoutingPresetKey | number): RoutingPreset {
+  /** The change gate for DSP writes. Every HTTP-initiated DSP write goes through it. */
+  public getDspGate(): DspChangeGate {
+    return this.dspGate;
+  }
+
+  /** Current decoded value of a catalog point from the subscription cache, if known. */
+  private getDspPointValue(pointId: string): DspPointValue | undefined {
+    const point = findPoint(pointId);
+    if (!point) return undefined;
+    const value = this.dspCache.item(point)?.value;
+    return value === null || value === undefined ? undefined : value;
+  }
+
+  /** Proposes a preset recall through the gate (zone pa). Nothing is sent until confirmed. */
+  public proposePreset(presetKeyOrId: RoutingPresetKey | number): DspProposal {
+    const preset = this.resolvePreset(presetKeyOrId);
+    return this.dspGate.propose([
+      {
+        kind: 'preset',
+        presetId: preset.id,
+        label: `Recall preset ${preset.name}`,
+        apply: () => {
+          this.recallPreset(preset.id);
+        },
+      },
+    ]);
+  }
+
+  /** Proposes a full reset through the gate (zone pa). Nothing is sent until confirmed. */
+  public proposeReset(): DspProposal {
+    return this.dspGate.propose([
+      {
+        kind: 'reset',
+        label: 'Reset mixer and channels',
+        apply: () => {
+          this.resetToDefaults();
+        },
+      },
+    ]);
+  }
+
+  private resolvePreset(presetKeyOrId: RoutingPresetKey | number): RoutingPreset {
     let preset: RoutingPreset | undefined;
 
     if (typeof presetKeyOrId === 'number') {
@@ -661,6 +714,14 @@ export class SoundManager extends EventEmitter {
     if (!preset) {
       throw new Error(`Unknown preset: ${presetKeyOrId}`);
     }
+    return preset;
+  }
+
+  /**
+   * Recalls a preset immediately. Not reachable over HTTP: the routes go through the DSP change gate.
+   */
+  public recallPreset(presetKeyOrId: RoutingPresetKey | number): RoutingPreset {
+    const preset = this.resolvePreset(presetKeyOrId);
 
     this.currentPreset = preset;
     const packet = buildRecallPresetPacket(preset.id);

@@ -51,8 +51,8 @@ test('resetToDefaults restores all channels, mutes, and master mixes to church b
   manager.close();
 });
 
-test('POST /api/v1/reset resets mixer via HTTP', async () => {
-  const manager = new SoundManager({ mode: 'simulation' });
+test('POST /api/v1/reset is refused with 403 while the DSP gate is off', async () => {
+  const manager = new SoundManager({ mode: 'simulation', dspWriteMode: 'off' });
   const { app } = createServer({ manager, enableTelemetry: false });
 
   // Alter a channel
@@ -64,11 +64,26 @@ test('POST /api/v1/reset resets mixer via HTTP', async () => {
     url: '/api/v1/reset',
   });
 
-  assert.equal(res.statusCode, 200);
+  assert.equal(res.statusCode, 403);
+  assert.equal(res.json().error, 'dsp_write_disabled');
+  assert.equal(manager.getChannel('kapula1')?.volumePercent, 30);
+
+  manager.close();
+  await app.close();
+});
+
+test('POST /api/v1/reset returns a pending proposal (202) when the gate is in confirm mode', async () => {
+  const manager = new SoundManager({ mode: 'simulation', dspWriteMode: 'confirm' });
+  const { app } = createServer({ manager, enableTelemetry: false });
+
+  manager.setMicVolume('kapula1', 30);
+  const res = await app.inject({ method: 'POST', url: '/api/v1/reset' });
+
+  assert.equal(res.statusCode, 202);
   const json = res.json();
-  assert.equal(json.ok, true);
-  assert.equal(json.snapshot.service, 'pisound');
-  assert.equal(manager.getChannel('kapula1')?.volumePercent, 75);
+  assert.equal(json.proposal.status, 'pending');
+  assert.equal(json.proposal.requiredConfirmations, 2);
+  assert.equal(manager.getChannel('kapula1')?.volumePercent, 30);
 
   manager.close();
   await app.close();

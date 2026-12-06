@@ -1,5 +1,6 @@
-import fastify, { type FastifyInstance } from 'fastify';
+import fastify, { type FastifyInstance, type FastifyReply } from 'fastify';
 import { SoundManager } from './manager.js';
+import { DspGateError, type DspGateErrorCode } from './dsp/gate.js';
 import { TelemetrySender } from './telemetry/sender.js';
 import {
   INPUT_PROFILES,
@@ -17,6 +18,31 @@ export interface ServerOptions {
   enableTelemetry?: boolean | undefined;
   telemetryHost?: string | undefined;
   telemetryPort?: number | undefined;
+}
+
+/** HTTP status for each DSP change gate error code. */
+const GATE_HTTP_STATUS: Record<DspGateErrorCode, number> = {
+  dsp_write_disabled: 403,
+  unknown_point: 404,
+  unknown_change: 404,
+  not_writable: 403,
+  unsupported_kind: 400,
+  bad_value: 400,
+  out_of_range: 400,
+  no_items: 400,
+  expired: 410,
+  wrong_step: 409,
+  hash_mismatch: 409,
+  already_applied: 409,
+  send_failed: 500,
+};
+
+function replyGateError(reply: FastifyReply, err: unknown) {
+  if (err instanceof DspGateError) {
+    return reply.status(GATE_HTTP_STATUS[err.code]).send({ error: err.code, message: err.message });
+  }
+  const message = err instanceof Error ? err.message : String(err);
+  return reply.status(400).send({ error: message });
 }
 
 export function createServer(options: ServerOptions = {}): {
@@ -252,25 +278,57 @@ export function createServer(options: ServerOptions = {}): {
     return { ok: true, group: req.params.group, action: 'unmuted_all' };
   });
 
-  // 16. Recall preset
+  // 16. Propose a preset recall (zone pa). Applied only after confirmation through the DSP gate.
   app.post<{ Params: { preset: string } }>('/api/v1/presets/:preset', async (req, reply) => {
     const pStr = req.params.preset;
     const asNum = parseInt(pStr, 10);
     try {
-      const preset = isNaN(asNum)
-        ? manager.recallPreset(pStr as RoutingPresetKey)
-        : manager.recallPreset(asNum);
-      return { ok: true, preset };
+      const proposal = isNaN(asNum)
+        ? manager.proposePreset(pStr as RoutingPresetKey)
+        : manager.proposePreset(asNum);
+      return reply.status(202).send({ ok: true, status: 'pending', proposal });
     } catch (err: unknown) {
-      const message = err instanceof Error ? err.message : String(err);
-      return reply.status(400).send({ error: message });
+      return replyGateError(reply, err);
     }
   });
 
-  // 17. Reset all mixer parameters and channels to church defaults
-  app.post('/api/v1/reset', async () => {
-    const snapshot = manager.resetToDefaults();
-    return { ok: true, snapshot };
+  // 17. Propose a reset of mixer and channels to church defaults (zone pa). Applied only after confirmation.
+  app.post('/api/v1/reset', async (_req, reply) => {
+    try {
+      const proposal = manager.proposeReset();
+      return reply.status(202).send({ ok: true, status: 'pending', proposal });
+    } catch (err: unknown) {
+      return replyGateError(reply, err);
+    }
+  });
+
+  // 17b. DSP change gate: confirm a pending change (step 1, then step 2 for pa zones).
+  app.post<{ Params: { id: string }; Body: { step?: unknown; restatementHash?: unknown } }>(
+    '/api/v1/dsp/changes/:id/confirm',
+    async (req, reply) => {
+      const step = req.body?.step;
+      if (step !== 1 && step !== 2) {
+        return reply.status(400).send({ error: 'bad_step', message: "Field 'step' must be 1 or 2" });
+      }
+      const hash = req.body?.restatementHash;
+      if (hash !== undefined && typeof hash !== 'string') {
+        return reply.status(400).send({ error: 'bad_hash', message: "Field 'restatementHash' must be a string" });
+      }
+      try {
+        const proposal = manager
+          .getDspGate()
+          .confirm(req.params.id, { step, restatementHash: typeof hash === 'string' ? hash : undefined });
+        return { ok: true, proposal };
+      } catch (err: unknown) {
+        return replyGateError(reply, err);
+      }
+    }
+  );
+
+  // 17c. DSP change gate: proposals (newest first) and audit log.
+  app.get('/api/v1/dsp/changes', async () => {
+    const gate = manager.getDspGate();
+    return { mode: gate.getMode(), changes: gate.list(), audit: gate.audit() };
   });
 
   // 18. Multi-mix management: List all configured mixes and master levels
