@@ -181,3 +181,17 @@ goes through `DspChangeGate`:
   bypass ON is itself a gate proposal (zone `pa`, 2 confirmations); turning it OFF is immediate
   (safe direction). With the general gate `off`, enabling bypass is only possible via env.
 - Setting a channel's AGC mode to `agc-pi` over HTTP while bypass is on is a `pa` proposal too.
+
+**Hard + soft layers (Juha: "Gates: hard (env) and soft (runtime)").** Both gates have two layers;
+the effective mode is the stricter of the two.
+- General write gate: hard `PISOUND_DSP_WRITE = off|confirm` (env, default off). Soft
+  `GET/PUT /api/v1/dsp/gate {mode: off|confirm}`. Soft starts `off` at every start-up. Soft can
+  never exceed hard (PUT confirm with hard off → 409 `hard_gate_off`). Soft on/off is immediate:
+  enabling it only allows proposals; each write still needs its confirmations.
+- AGC gate: hard `PISOUND_AGC_WRITE = off|bypass` (env, default off). Soft
+  `GET/PUT /api/v1/agc/gate {mode: off|bypass}`, starts `off` at every start-up, can't exceed hard.
+  Soft OFF is immediate. Soft ON (bypass) is a gate proposal (zone `pa`, 2 confirmations) through
+  the general gate, so it needs the general gate effective `confirm`. (Replaces the runtime part
+  of G2 above.)
+- Both gates' state (hard, soft, effective) appear in `/health`, `/api/v1/status` and SSE
+  `gate_change` events.
