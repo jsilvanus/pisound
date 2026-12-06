@@ -12,11 +12,13 @@ interface Harness {
   clock: { t: number };
 }
 
+/** Both layers follow `mode`, so 'confirm' gives an open gate (hard confirm and soft confirm). */
 function makeGate(mode: 'off' | 'confirm', opts: { ttlMs?: number; getCurrent?: (id: string) => number | boolean | undefined } = {}): Harness {
   const sent: Buffer[] = [];
   const clock = { t: 1_000_000 };
   const gate = new DspChangeGate({
     mode,
+    softMode: mode,
     send: (p) => {
       sent.push(p);
     },
@@ -58,17 +60,19 @@ test('off mode: propose throws dsp_write_disabled, nothing is sent, refusal is a
   assert.match(audit[0]?.detail ?? '', /dsp_write_disabled/);
 });
 
-test('mode defaults to off from PISOUND_DSP_WRITE; only exactly "confirm" enables it', () => {
+test('hard layer defaults to off from PISOUND_DSP_WRITE; only exactly "confirm" enables it', () => {
   const saved = process.env.PISOUND_DSP_WRITE;
   try {
     delete process.env.PISOUND_DSP_WRITE;
-    assert.equal(new DspChangeGate({ send: () => {} }).getMode(), 'off');
+    assert.equal(new DspChangeGate({ send: () => {} }).getState().hard, 'off');
     process.env.PISOUND_DSP_WRITE = 'CONFIRM';
-    assert.equal(new DspChangeGate({ send: () => {} }).getMode(), 'off');
+    assert.equal(new DspChangeGate({ send: () => {} }).getState().hard, 'off');
     process.env.PISOUND_DSP_WRITE = 'yes';
-    assert.equal(new DspChangeGate({ send: () => {} }).getMode(), 'off');
+    assert.equal(new DspChangeGate({ send: () => {} }).getState().hard, 'off');
     process.env.PISOUND_DSP_WRITE = 'confirm';
-    assert.equal(new DspChangeGate({ send: () => {} }).getMode(), 'confirm');
+    assert.equal(new DspChangeGate({ send: () => {} }).getState().hard, 'confirm');
+    // The soft layer still starts off, so the effective mode stays off until it is switched on.
+    assert.equal(new DspChangeGate({ send: () => {} }).getMode(), 'off');
   } finally {
     if (saved === undefined) delete process.env.PISOUND_DSP_WRITE;
     else process.env.PISOUND_DSP_WRITE = saved;
@@ -209,7 +213,7 @@ test('multi-item change sends packets in item order', () => {
 test('mode switched off between proposal and final confirmation: refused, nothing sent', () => {
   const { gate, sent } = makeGate('confirm');
   const p = gate.propose([point('sakasti.gain', -6)]);
-  gate.setMode('off');
+  gate.setSoft('off');
   expectGateError(() => gate.confirm(p.changeId, { step: 1, restatementHash: p.restatementHash }), 'dsp_write_disabled');
   assert.equal(sent.length, 0);
   assert.equal(gate.list()[0]?.status, 'pending');
@@ -281,7 +285,7 @@ test('HTTP: presets and reset return 403 dsp_write_disabled when the gate is off
 });
 
 test('HTTP: reset and preset propose (202), then apply only after both confirmations', async () => {
-  const manager = new SoundManager({ mode: 'simulation', dspWriteMode: 'confirm' });
+  const manager = new SoundManager({ mode: 'simulation', dspWriteMode: 'confirm', dspSoftMode: 'confirm' });
   const { app } = createServer({ manager, enableTelemetry: false });
   manager.setMicVolume('kapula1', 30);
 
@@ -344,4 +348,116 @@ test('HTTP: reset and preset propose (202), then apply only after both confirmat
 
   manager.close();
   await app.close();
+});
+
+test('soft layer starts off; effective is confirm only when hard and soft are both confirm', () => {
+  const gate = new DspChangeGate({ mode: 'confirm', send: () => {} });
+  assert.deepEqual(gate.getState(), { hard: 'confirm', soft: 'off', effective: 'off' });
+  assert.equal(gate.getMode(), 'off');
+  gate.setSoft('confirm');
+  assert.deepEqual(gate.getState(), { hard: 'confirm', soft: 'confirm', effective: 'confirm' });
+  gate.setSoft('off');
+  assert.deepEqual(gate.getState(), { hard: 'confirm', soft: 'off', effective: 'off' });
+});
+
+test('soft confirm is refused with hard_gate_off while hard is off; state is unchanged', () => {
+  const changes: string[] = [];
+  const gate = new DspChangeGate({ mode: 'off', send: () => {}, onChange: (s) => changes.push(s.effective) });
+  expectGateError(() => gate.setSoft('confirm'), 'hard_gate_off');
+  assert.deepEqual(gate.getState(), { hard: 'off', soft: 'off', effective: 'off' });
+  assert.equal(changes.length, 0);
+  // soft off is always allowed, and is a no-op here
+  assert.deepEqual(gate.setSoft('off'), { hard: 'off', soft: 'off', effective: 'off' });
+  assert.equal(changes.length, 0);
+});
+
+test('onChange fires only when the soft layer actually changes', () => {
+  const seen: Array<{ hard: string; soft: string; effective: string }> = [];
+  const gate = new DspChangeGate({ mode: 'confirm', send: () => {}, onChange: (s) => seen.push(s) });
+  gate.setSoft('confirm');
+  gate.setSoft('confirm');
+  gate.setSoft('off');
+  assert.deepEqual(
+    seen.map((s) => s.effective),
+    ['confirm', 'off'],
+  );
+});
+
+test('soft off between proposal and final confirmation: the final step is refused and nothing is sent', () => {
+  const { gate, sent } = makeGate('confirm');
+  const p = gate.propose([point('sakasti.gain', -6)]);
+  gate.setSoft('off');
+  expectGateError(() => gate.confirm(p.changeId, { step: 1, restatementHash: p.restatementHash }), 'dsp_write_disabled');
+  assert.equal(sent.length, 0);
+});
+
+test('action item: label, zone and restatement are kept; pa actions carry the PA prefix; apply runs on the final step only', () => {
+  const { gate, sent } = makeGate('confirm');
+  let applied = 0;
+  const p = gate.propose([
+    { kind: 'action', label: 'Mic Kapula 1', zone: 'pa', restatement: 'Mic Kapula 1: on → off', apply: () => void (applied += 1) },
+  ]);
+  assert.equal(p.requiredConfirmations, 2);
+  assert.deepEqual(p.zones, ['pa']);
+  assert.equal(p.restatement, 'SALI/PA CHANGE — Mic Kapula 1: on → off');
+  assert.equal(p.items[0]?.kind, 'action');
+  assert.equal(p.items[0]?.label, 'Mic Kapula 1');
+  gate.confirm(p.changeId, { step: 1 });
+  assert.equal(applied, 0);
+  gate.confirm(p.changeId, { step: 2, restatementHash: p.restatementHash });
+  assert.equal(applied, 1);
+  assert.equal(sent.length, 0);
+});
+
+test('stream and radio zones need one confirmation and carry no PA prefix', () => {
+  const { gate } = makeGate('confirm');
+  const p = gate.propose([
+    { kind: 'action', label: 'Mix Striimi master', zone: 'stream', restatement: 'Mix Striimi master: 75% → 60%', apply: () => {} },
+  ]);
+  assert.equal(p.requiredConfirmations, 1);
+  assert.deepEqual(p.zones, ['stream']);
+  assert.equal(p.restatement, 'Mix Striimi master: 75% → 60%');
+});
+
+test('HTTP: GET and PUT /api/v1/dsp/gate; PUT confirm while hard is off gives 409 hard_gate_off; health and status carry writeGate', async () => {
+  const off = new SoundManager({ mode: 'simulation', enableAutoPiLoop: false, dspWriteMode: 'off' });
+  const offApp = createServer({ manager: off, enableTelemetry: false });
+  try {
+    const got = await offApp.app.inject({ method: 'GET', url: '/api/v1/dsp/gate' });
+    assert.equal(got.statusCode, 200);
+    assert.deepEqual(got.json(), { hard: 'off', soft: 'off', effective: 'off' });
+
+    const refused = await offApp.app.inject({ method: 'PUT', url: '/api/v1/dsp/gate', payload: { mode: 'confirm' } });
+    assert.equal(refused.statusCode, 409);
+    assert.equal(refused.json().error, 'hard_gate_off');
+    assert.equal(off.getWriteGateState().soft, 'off');
+
+    const bad = await offApp.app.inject({ method: 'PUT', url: '/api/v1/dsp/gate', payload: { mode: 'yes' } });
+    assert.equal(bad.statusCode, 400);
+
+    const health = await offApp.app.inject({ method: 'GET', url: '/health' });
+    assert.deepEqual(health.json().writeGate, { hard: 'off', soft: 'off', effective: 'off' });
+    const status = await offApp.app.inject({ method: 'GET', url: '/api/v1/status' });
+    assert.deepEqual(status.json().writeGate, { hard: 'off', soft: 'off', effective: 'off' });
+  } finally {
+    off.close();
+    await offApp.app.close();
+  }
+
+  const on = new SoundManager({ mode: 'simulation', enableAutoPiLoop: false, dspWriteMode: 'confirm' });
+  const events: string[] = [];
+  on.on('gate_change', (s: { effective: string }) => events.push(s.effective));
+  const onApp = createServer({ manager: on, enableTelemetry: false });
+  try {
+    const put = await onApp.app.inject({ method: 'PUT', url: '/api/v1/dsp/gate', payload: { mode: 'confirm' } });
+    assert.equal(put.statusCode, 200);
+    assert.deepEqual(put.json(), { hard: 'confirm', soft: 'confirm', effective: 'confirm' });
+    assert.deepEqual(events, ['confirm']);
+    const back = await onApp.app.inject({ method: 'PUT', url: '/api/v1/dsp/gate', payload: { mode: 'off' } });
+    assert.deepEqual(back.json(), { hard: 'confirm', soft: 'off', effective: 'off' });
+    assert.deepEqual(events, ['confirm', 'off']);
+  } finally {
+    on.close();
+    await onApp.app.close();
+  }
 });

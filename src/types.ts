@@ -335,6 +335,8 @@ export interface MicChannelState extends MicChannelConfig {
   peakDbfs: number; // Instantaneous or RMS meter (-80 to 0)
   lastChangedAt: string;
   mixes: Record<string, ChannelMixSend>; // Per-mix routing and gain (e.g. sali, striimi, webradio)
+  /** true while the agc-pi loop computes but does not send (AGC gate is off). false when it sends. */
+  agcDryRun: boolean;
 }
 
 export type RoutingPresetKey = 'mixer' | 'normal' | 'open' | 'mute';

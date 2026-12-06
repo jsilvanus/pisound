@@ -10,7 +10,8 @@ import { decodePacket } from '../src/protocol/london-di.js';
 type WriteMode = 'off' | 'confirm';
 
 function harness(mode: WriteMode) {
-  const manager = new SoundManager({ mode: 'simulation', enableAutoPiLoop: false, dspWriteMode: mode });
+  // Both layers follow the mode: 'confirm' opens the gate, 'off' keeps it closed.
+  const manager = new SoundManager({ mode: 'simulation', enableAutoPiLoop: false, dspWriteMode: mode, dspSoftMode: mode });
   const { app, stop } = createServer({ manager, enableTelemetry: false });
   return { manager, app, stop };
 }

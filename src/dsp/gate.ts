@@ -4,8 +4,10 @@
  * Flow: propose(items) → confirm(changeId, step 1) → [confirm(changeId, step 2) for PA zones]
  * → packets are built and sent, in order, only after the final confirmation.
  *
- * Mode comes from PISOUND_DSP_WRITE. Anything other than exactly 'confirm' is 'off', and 'off'
- * refuses every proposal, so nothing reaches the DSP. Pure logic: no I/O except the injected `send`.
+ * Two layers, both must be 'confirm' for the gate to be open (effective = the stricter of the two):
+ * - hard: PISOUND_DSP_WRITE (env, or the `mode` option). Anything other than exactly 'confirm' is 'off'.
+ * - soft: runtime switch, starts 'off' at every construction. Can never be 'confirm' while hard is 'off'.
+ * 'off' refuses every proposal, so nothing reaches the DSP. Pure logic: no I/O except the injected `send`.
  */
 
 import { createHash, randomUUID } from 'node:crypto';
@@ -19,6 +21,13 @@ import { GAIN_MAX_DB, GAIN_MIN_DB, dbToGainRaw, hzToFreqRaw } from './values.js'
 
 export type DspWriteMode = 'off' | 'confirm';
 export type DspPointValue = number | boolean;
+
+/** Both layers of the general write gate and the effective mode (stricter of the two). */
+export interface DspWriteGateState {
+  hard: DspWriteMode;
+  soft: DspWriteMode;
+  effective: DspWriteMode;
+}
 
 /** Boost/cut limit in dB for EQ band points (chosen here; not stated in the design notes). */
 export const BOOSTCUT_LIMIT_DB = 15;
@@ -42,6 +51,7 @@ export type DspGateErrorCode =
   | 'wrong_step'
   | 'hash_mismatch'
   | 'already_applied'
+  | 'hard_gate_off'
   | 'send_failed';
 
 export class DspGateError extends Error {
@@ -57,12 +67,14 @@ export class DspGateError extends Error {
 export type ChangeItem =
   | { kind: 'point'; pointId: string; value: DspPointValue }
   | { kind: 'preset'; presetId: number; label: string; apply?: () => void }
-  | { kind: 'reset'; label: string; apply: () => void };
+  | { kind: 'reset'; label: string; apply: () => void }
+  /** Generic write of an older mic/mix endpoint. `restatement` is the human line, e.g. "Mic Kapula 1: on → off". */
+  | { kind: 'action'; label: string; zone: DspZone; restatement: string; apply: () => void };
 
 export type ProposalStatus = 'pending' | 'applied' | 'expired' | 'failed';
 
 export interface ProposalItemView {
-  kind: 'point' | 'preset' | 'reset';
+  kind: 'point' | 'preset' | 'reset' | 'action';
   label: string;
   zone: DspZone;
   pointId?: string | undefined;
@@ -89,7 +101,7 @@ export interface DspProposal {
 export interface DspAuditEntry {
   at: string;
   changeId?: string | undefined;
-  action: 'propose' | 'confirm' | 'apply' | 'reject';
+  action: 'propose' | 'confirm' | 'apply' | 'reject' | 'gate';
   detail: string;
 }
 
@@ -99,6 +111,10 @@ export interface DspChangeGateOptions {
   send: (packet: Buffer) => void;
   now?: (() => number) | undefined;
   ttlMs?: number | undefined;
+  /** Soft layer, runtime. Starts 'off' unless given here (tests). Never 'confirm' while hard is 'off'. */
+  softMode?: DspWriteMode | undefined;
+  /** Called after the soft layer changes (not at construction). */
+  onChange?: ((state: DspWriteGateState) => void) | undefined;
   /** Current decoded value of a point, used only for the restatement. */
   getCurrent?: ((pointId: string) => DspPointValue | undefined) | undefined;
 }
@@ -206,7 +222,9 @@ function buildPointPacket(point: DspPoint, value: DspPointValue): Buffer {
 }
 
 export class DspChangeGate {
-  private mode: DspWriteMode;
+  private readonly hard: DspWriteMode;
+  private soft: DspWriteMode;
+  private readonly onChange: ((state: DspWriteGateState) => void) | undefined;
   private readonly send: (packet: Buffer) => void;
   private readonly now: () => number;
   private readonly ttlMs: number;
@@ -217,26 +235,48 @@ export class DspChangeGate {
   constructor(options: DspChangeGateOptions) {
     const envMode = process.env.PISOUND_DSP_WRITE;
     const requested = options.mode ?? envMode;
-    this.mode = requested === 'confirm' ? 'confirm' : 'off';
+    this.hard = requested === 'confirm' ? 'confirm' : 'off';
+    this.soft = options.softMode === 'confirm' && this.hard === 'confirm' ? 'confirm' : 'off';
+    this.onChange = options.onChange;
     this.send = options.send;
     this.now = options.now ?? (() => Date.now());
     this.ttlMs = options.ttlMs ?? DEFAULT_TTL_MS;
     this.getCurrent = options.getCurrent;
   }
 
+  /** Effective mode: 'confirm' only when both layers are 'confirm'. */
   public getMode(): DspWriteMode {
-    return this.mode;
+    return this.getState().effective;
   }
 
-  /** In-process switch, used by tests and by the service owner. Not exposed over HTTP. */
-  public setMode(mode: DspWriteMode): void {
-    this.mode = mode === 'confirm' ? 'confirm' : 'off';
+  public getState(): DspWriteGateState {
+    const effective: DspWriteMode = this.hard === 'confirm' && this.soft === 'confirm' ? 'confirm' : 'off';
+    return { hard: this.hard, soft: this.soft, effective };
+  }
+
+  /**
+   * Soft layer switch (runtime, HTTP PUT /api/v1/dsp/gate). Turning it on only allows proposals;
+   * every write still needs its confirmations. Refused when the hard layer is 'off'.
+   */
+  public setSoft(mode: DspWriteMode): DspWriteGateState {
+    const requested: DspWriteMode = mode === 'confirm' ? 'confirm' : 'off';
+    if (requested === 'confirm' && this.hard !== 'confirm') {
+      throw this.refuse('hard_gate_off', undefined, 'soft gate cannot be confirm while PISOUND_DSP_WRITE is off');
+    }
+    if (requested === this.soft) {
+      return this.getState();
+    }
+    this.soft = requested;
+    this.auditAdd({ action: 'gate', detail: `soft gate set to ${requested}` });
+    const state = this.getState();
+    this.onChange?.(state);
+    return state;
   }
 
   /** Validates the changes and records a pending proposal. Nothing is sent. */
   public propose(items: ChangeItem[]): DspProposal {
-    if (this.mode !== 'confirm') {
-      throw this.refuse('dsp_write_disabled', undefined, 'proposal refused: PISOUND_DSP_WRITE is off');
+    if (this.getMode() !== 'confirm') {
+      throw this.refuse('dsp_write_disabled', undefined, 'proposal refused: write gate is off (hard or soft layer)');
     }
     if (items.length === 0) {
       throw this.refuse('no_items', undefined, 'proposal refused: no changes given');
@@ -303,8 +343,8 @@ export class DspChangeGate {
       proposal.status = 'expired';
       throw this.refuse('expired', changeId, 'change expired');
     }
-    if (this.mode !== 'confirm') {
-      throw this.refuse('dsp_write_disabled', changeId, 'confirmation refused: PISOUND_DSP_WRITE is off');
+    if (this.getMode() !== 'confirm') {
+      throw this.refuse('dsp_write_disabled', changeId, 'confirmation refused: write gate is off (hard or soft layer)');
     }
 
     const step = input.step;
@@ -381,6 +421,13 @@ export class DspChangeGate {
         line: `${PA_PREFIX}${item.label}: unknown → church defaults`,
       };
     }
+    if (item.kind === 'action') {
+      const prefix = item.zone === 'pa' ? PA_PREFIX : '';
+      return {
+        view: { kind: 'action', label: item.label, zone: item.zone },
+        line: `${prefix}${item.restatement}`,
+      };
+    }
     throw new DspGateError('unsupported_kind', 'unknown change item kind');
   }
 
@@ -400,6 +447,7 @@ export class DspChangeGate {
           actions.push(() => this.send(packet));
         }
       } else {
+        // reset and action items: the caller's apply runs the older manager method with absolute values.
         const apply = item.apply;
         actions.push(() => apply());
       }

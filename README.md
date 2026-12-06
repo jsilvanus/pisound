@@ -135,10 +135,15 @@ Environment variables:
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `PISOUND_DSP_WRITE` | `off` | `off` refuses every proposal (403 `dsp_write_disabled`). `confirm` enables the proposal and confirmation flow. Any other value counts as `off`. |
+| `PISOUND_DSP_WRITE` | `off` | Hard layer of the write gate. `off` refuses every proposal (403 `dsp_write_disabled`). `confirm` allows the soft layer to open the gate. Any other value counts as `off`. |
 | `PISOUND_DSP_READ` | `1` | `0` disables the read-only subscriptions. |
 | `PISOUND_DSP_METERS` | off | `1` subscribes to the meter points. |
 | `PISOUND_DSP_METER_MS` | `500` | Meter subscription rate in milliseconds. |
+
+Two layers gate every write (hard and soft; the effective mode is the stricter of the two):
+- **Hard**: `PISOUND_DSP_WRITE` from the environment, fixed for the life of the process.
+- **Soft**: runtime switch, `GET` and `PUT /api/v1/dsp/gate` with `{"mode": "off" | "confirm"}`. It starts `off` at every start-up. Setting `confirm` while hard is `off` is refused with 409 `hard_gate_off`. Turning soft on only allows proposals; each write still needs its confirmations.
+- The effective mode is `confirm` only when both are `confirm`. `GET /health`, `GET /api/v1/status` and the SSE event `gate_change` carry `writeGate: {hard, soft, effective}`.
 
 Zones (every DSP point and router output has one):
 - `pa`: anything that can reach the PA. Main L/R (P72), SUB, Kanttori outputs, mixer mains, output cards D1-D3 and E1-E4 mutes, delays, presets and reset.
@@ -149,10 +154,12 @@ Zones (every DSP point and router output has one):
 - `meter`: meter points (read only).
 
 Routes:
-- Read: `GET /api/v1/dsp/points`, `values`, `router`, `outputs`, `sakasti`, `inputs/video`.
+- Read: `GET /api/v1/dsp/points`, `values`, `router`, `outputs`, `sakasti`, `inputs/video`. Gate state: `GET /api/v1/dsp/gate`, set soft layer: `PUT /api/v1/dsp/gate`.
 - Propose: `POST /api/v1/dsp/changes` (point list), `POST /api/v1/dsp/sakasti`, `POST /api/v1/dsp/router/:in/:out`, `POST /api/v1/dsp/inputs/video`. Presets and reset (`POST /api/v1/presets/:preset`, `POST /api/v1/reset`) are proposed the same way (zone `pa`).
+- Older mic and mix writes are proposed through the same gate: `POST /api/v1/mics/:id/state|toggle|solo|volume|profile`, `POST /api/v1/groups/:group/mute-all|unmute-all`, `POST /api/v1/mixes/:mixId/master/volume|mute`, `POST /api/v1/mixes/:mixId/channels/:channelId` and `.../toggle`. They answer 202 with a proposal, or 403 `dsp_write_disabled` while the gate is off. Nothing changes until the confirmations. Zones: mic, group and `sali` changes are `pa`; `striimi` is `stream`; `webradio` is `radio`. Validation (404 unknown mic or mix, 400 bad value, 409 `no_master_mute` for the Striimi master) happens before anything is proposed. Read routes, meter, AGC and EQ configuration are not gated because they send nothing to the DSP.
+- The Striimi master has no mute, so `POST /api/v1/mixes/striimi/master/mute` answers 409 `no_master_mute` and nothing is proposed.
 - Confirm and audit: `POST /api/v1/dsp/changes/:id/confirm`, `GET /api/v1/dsp/changes`.
-- CLI: `pisound dsp points|values|router|outputs|sakasti|video`, `pisound dsp set`, `router-set`, `sakasti-set`, `video-set`, `confirm`, `changes`.
+- CLI: `pisound dsp points|values|router|outputs|sakasti|video`, `pisound dsp set`, `router-set`, `sakasti-set`, `video-set`, `confirm`, `changes`, `gate [off|confirm]`. The older mic and mix commands (`pisound mic`, `pisound mix`, `pisound wireless`) print the proposal and the confirm commands when the gate is open.
 
 Confirmation flow:
 1. Propose. The response (202) holds `changeId`, `restatement` (the exact text of the change), `restatementHash` and `requiredConfirmations`. Nothing is sent.
@@ -167,7 +174,12 @@ Rules:
 - Sali mix: the `sali` mix is labelled "Puhemikit (Mic Mixer, ei Sali-pääsumma)". Its master is the Mic Mixer main fader (Obj 260 param 20000/20001), not the final PA sum (P72, read only) and not Saarnatuoli. See CONTRACT.md section 4.
 - OpenAPI: `GET /api/v1/openapi.json` (source `docs/openapi.json`). Point table: `docs/dsp-points.md`, regenerate with `pnpm docs:points`.
 
-> **Known gap:** the older mic and mix endpoints (`/api/v1/mics/*` state, toggle, solo, volume, profile, `/api/v1/groups/*` mute-all and unmute-all, `/api/v1/mixes/*` master and channel, and the AGC `agc-pi` loop) still write to the DSP directly. They are **not** behind `PISOUND_DSP_WRITE`. Moving them through the gate is future work.
+**AGC gate (separate from the write gate).** The `agc-pi` fader rider (100 ms loop) is not proposed. It has its own gate, with two layers (effective = the stricter of the two):
+- Hard: `PISOUND_AGC_WRITE=bypass` (env). Anything else is off. Default off.
+- Soft: runtime, `GET /api/v1/agc/gate` and `PUT /api/v1/agc/gate {"mode":"off"|"bypass"}`. It starts off at every start-up and can never be `bypass` while hard is off (409 `hard_gate_off`). Turning it off is immediate.
+- Effective is `bypass` only when both are `bypass`. Then the rider sends its fader packets for channels with AGC mode `agc-pi`, bypassing the general write gate. Nothing else bypasses it.
+- While the AGC gate is off the rider still computes and updates `volumePercent`, but sends nothing. Such channels report `agcDryRun: true`.
+- `/health` and `/api/v1/status` carry `agcGate` next to `writeGate`. SSE sends `agc_gate_change`. CLI: `pisound agc gate [off|bypass]`.
 
 ## Pi Ecosystem Integration & Status Updates
 
