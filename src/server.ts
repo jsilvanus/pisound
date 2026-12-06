@@ -319,6 +319,9 @@ export function createServer(options: ServerOptions = {}): {
         const state = manager.setMixMasterMute(req.params.mixId, req.body.muted);
         return { ok: true, mixId: req.params.mixId, master: state };
       } catch (err: unknown) {
+        if ((err as { code?: string })?.code === 'no_master_mute') {
+          return reply.status(409).send({ error: 'no_master_mute' });
+        }
         const message = err instanceof Error ? err.message : String(err);
         return reply.status(400).send({ error: message });
       }

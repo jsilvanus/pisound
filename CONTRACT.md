@@ -59,3 +59,10 @@ Every microphone channel has an assigned **Input Profile**:
 * `POST /api/v1/groups/:group/unmute-all`: Bulk unmute
 * `POST /api/v1/presets/:preset`: `normal`, `mixer`, `open`, `mute`, or ID
 * `GET /api/v1/events`: Server-Sent Events (SSE) stream
+
+## 4. Mix masters
+
+* `sali` (label "Puhemikit (Mic Mixer, ei Sali-pääsumma)") master is the Mic Mixer main fader: Obj 260 param 20000 (gain) and 20001 (mute). The picontrol "Sali" slider now moves this fader. Before this fix it moved the Saarnatuoli channel gain (param 0). The final PA sum is P72 Obj 361 (Main L/R), read only.
+* `striimi` master is P71 Output 13 gain (param 17920). The Striimi master has no mute, because the P71 router has no output mute. `POST /api/v1/mixes/striimi/master/mute` returns HTTP 409 `{"error":"no_master_mute"}` and sends nothing.
+* `webradio` master is RADIO VOL, Obj 360 (gain param 0, mute param 1).
+* `PISOUND_DSP_READ=0` disables the read-only DSP point subscriptions (default on).

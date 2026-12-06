@@ -21,7 +21,6 @@ import {
   type SystemSoundSnapshot,
 } from './types.js';
 import {
-  BSS_OBJECT_IDS,
   DEFAULT_NODE_ID,
   DEFAULT_OBJECT_ID,
   MSG_SET,
@@ -36,7 +35,7 @@ import {
 } from './protocol/london-di.js';
 import { SoundwebClient } from './soundweb/client.js';
 import { SoundwebSimulator } from './soundweb/simulator.js';
-import { DSP_POINTS, objectIdBytes } from './dsp/points.js';
+import { DSP_OBJECTS, DSP_POINTS, objectIdBytes } from './dsp/points.js';
 import { DspValueCache } from './dsp/values.js';
 
 /** Rate for the read-only DSP subscriptions (non-meter points), in ms. */
@@ -343,13 +342,16 @@ export class SoundManager extends EventEmitter {
     if (!master || !config) {
       throw new Error(`Unknown mix: ${mixId}`);
     }
+    if (config.masterMuteParamId === undefined) {
+      // Nothing is sent and local state is left untouched.
+      throw Object.assign(new Error('no_master_mute'), { code: 'no_master_mute' });
+    }
 
     master.isMuted = isMuted;
 
     if (config.objectId) {
       const objId = Buffer.from(config.objectId);
-      const paramId = (config.masterParamId ?? 0) + 1;
-      this.soundweb.send(buildSetMutePacket(paramId, isMuted, config.nodeId, objId));
+      this.soundweb.send(buildSetMutePacket(config.masterMuteParamId, isMuted, config.nodeId, objId));
     }
 
     this.emit('mix_master_change', master);
@@ -686,12 +688,15 @@ export class SoundManager extends EventEmitter {
         state.volumePercent = mix.defaultMasterVolume;
         state.isMuted = false;
         // Sync hardware master output if applicable (e.g. RADIO VOL Obj 360)
-        if (mix.id === 'webradio') {
-          const objId = Buffer.from(BSS_OBJECT_IDS.RADIO_VOL);
-          const gainPacket = buildSetGainPercentPacket(0, state.volumePercent, 1, objId);
-          this.soundweb.send(gainPacket);
-          const mutePacket = buildSetMutePacket(1, false, 1, objId);
-          this.soundweb.send(mutePacket);
+        if (mix.id === 'webradio' && mix.objectId) {
+          const objId = Buffer.from(mix.objectId);
+          const nodeId = mix.nodeId ?? DEFAULT_NODE_ID;
+          if (mix.masterParamId !== undefined) {
+            this.soundweb.send(buildSetGainPercentPacket(mix.masterParamId, state.volumePercent, nodeId, objId));
+          }
+          if (mix.masterMuteParamId !== undefined) {
+            this.soundweb.send(buildSetMutePacket(mix.masterMuteParamId, false, nodeId, objId));
+          }
         }
       }
     }
@@ -890,10 +895,12 @@ export class SoundManager extends EventEmitter {
       if (!mix.objectId) continue;
       const objId = Buffer.from(mix.objectId);
       const nodeId = mix.nodeId ?? DEFAULT_NODE_ID;
-      const gainParam = mix.masterParamId ?? 0;
-      const muteParam = gainParam + 1;
-      this.soundweb.send(buildSubscribePercentPacket(gainParam, rateMs, nodeId, objId));
-      this.soundweb.send(buildSubscribeStatePacket(muteParam, rateMs, nodeId, objId));
+      if (mix.masterParamId !== undefined) {
+        this.soundweb.send(buildSubscribePercentPacket(mix.masterParamId, rateMs, nodeId, objId));
+      }
+      if (mix.masterMuteParamId !== undefined) {
+        this.soundweb.send(buildSubscribeStatePacket(mix.masterMuteParamId, rateMs, nodeId, objId));
+      }
     }
   }
 
@@ -903,6 +910,9 @@ export class SoundManager extends EventEmitter {
    * with raw SUBSCRIBE only. Never sends SET, recall or string packets.
    */
   public subscribeDspPoints(): void {
+    // Escape hatch: PISOUND_DSP_READ=0 cuts all DSP read subscriptions (default on).
+    if ((process.env.PISOUND_DSP_READ ?? '1') === '0') return;
+
     const metersOn = process.env.PISOUND_DSP_METERS === '1';
     const meterRateMs = parsePositiveInt(process.env.PISOUND_DSP_METER_MS, DSP_METER_RATE_MS_DEFAULT);
     const seen = new Set<string>();
@@ -921,7 +931,10 @@ export class SoundManager extends EventEmitter {
         continue;
       }
       this.soundweb.send(buildSubscribeStatePacket(point.paramId, DSP_SUBSCRIBE_RATE_MS, DEFAULT_NODE_ID, objId));
-      this.soundweb.send(buildSubscribePercentPacket(point.paramId, DSP_SUBSCRIBE_RATE_MS, DEFAULT_NODE_ID, objId));
+      // Router crosspoints (P71, obj 334) are read raw only, to halve the packet count.
+      if (point.objectAddress !== DSP_OBJECTS.routerP71) {
+        this.soundweb.send(buildSubscribePercentPacket(point.paramId, DSP_SUBSCRIBE_RATE_MS, DEFAULT_NODE_ID, objId));
+      }
     }
   }
 
@@ -950,8 +963,8 @@ export class SoundManager extends EventEmitter {
       for (const [mixId, mix] of this.mixConfigs.entries()) {
         if (!mix.objectId) continue;
         const mixObj = Buffer.from(mix.objectId);
-        const muteParam = (mix.masterParamId ?? 0) + 1;
-        if (mixObj.equals(objId) && muteParam === paramId) {
+        if (mix.masterMuteParamId === undefined) continue;
+        if (mixObj.equals(objId) && mix.masterMuteParamId === paramId) {
           const master = this.mixMasterStates.get(mixId);
           if (master) {
             master.isMuted = isMuted;
@@ -981,8 +994,8 @@ export class SoundManager extends EventEmitter {
       for (const [mixId, mix] of this.mixConfigs.entries()) {
         if (!mix.objectId) continue;
         const mixObj = Buffer.from(mix.objectId);
-        const gainParam = mix.masterParamId ?? 0;
-        if (mixObj.equals(objId) && gainParam === paramId) {
+        if (mix.masterParamId === undefined) continue;
+        if (mixObj.equals(objId) && mix.masterParamId === paramId) {
           const master = this.mixMasterStates.get(mixId);
           if (master) {
             master.volumePercent = volumePercent;

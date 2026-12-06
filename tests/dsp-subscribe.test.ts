@@ -16,6 +16,12 @@ import {
 } from '../src/protocol/london-di.js';
 
 const FORBIDDEN_FOR_DSP_POINTS = [0x88, 0x8b, 0x8c, 0x8d, 0x91];
+const ROUTER_OBJECT = 334; // P71 router crosspoints
+/**
+ * The Striimi master fader (obj 334, param 17920) is also subscribed by the legacy subscribeLiveDspState()
+ * with SUBSCRIBE PERCENT to track its level. That is not a DSP catalog subscription, so it is exempt here.
+ */
+const STRIIMI_MASTER_PERCENT_KEY = '334:17920';
 
 /** Minimal loopback soundweb: accepts connections on 127.0.0.1 and records every byte received. */
 interface FakeSoundweb {
@@ -127,13 +133,42 @@ test('dsp subscribe: connecting sends only SUBSCRIBE / SUBSCRIBE PERCENT to DSP 
     assert.ok(t === 0x89 || t === 0x8e, `unexpected message type 0x${t.toString(16)}`);
   }
 
-  // Every non-meter catalog point gets a raw SUBSCRIBE and a SUBSCRIBE PERCENT.
+  // Every non-meter catalog point gets a raw SUBSCRIBE; all except the P71 router (obj 334) also get SUBSCRIBE PERCENT.
   const raw = new Set(dspPackets.filter((b) => b[0] === 0x89).map((b) => keyOf(objectOf(b), b.readUInt16BE(7))));
   const pct = new Set(dspPackets.filter((b) => b[0] === 0x8e).map((b) => keyOf(objectOf(b), b.readUInt16BE(7))));
   for (const p of DSP_POINTS.filter((p) => p.kind !== 'meter')) {
     const k = keyOf(p.objectAddress, p.paramId);
     assert.ok(raw.has(k), `missing SUBSCRIBE for ${p.id}`);
-    assert.ok(pct.has(k), `missing SUBSCRIBE PERCENT for ${p.id}`);
+    if (p.objectAddress === ROUTER_OBJECT) {
+      if (k !== STRIIMI_MASTER_PERCENT_KEY) assert.ok(!pct.has(k), `router crosspoint ${p.id} must be raw-only`);
+    } else {
+      assert.ok(pct.has(k), `missing SUBSCRIBE PERCENT for ${p.id}`);
+    }
+  }
+});
+
+test('dsp subscribe: router crosspoints (obj 334) get raw SUBSCRIBE only, no SUBSCRIBE PERCENT', async () => {
+  const packets = await connectAndCollect(METERS_OFF);
+  const routerPackets = packets.filter(
+    (b) => objectOf(b) === ROUTER_OBJECT && keyOf(objectOf(b), b.readUInt16BE(7)) !== STRIIMI_MASTER_PERCENT_KEY,
+  );
+  assert.ok(routerPackets.length > 0, 'expected router crosspoint subscriptions');
+  assert.ok(routerPackets.every((b) => b[0] === 0x89), 'router crosspoints must all be raw SUBSCRIBE (0x89)');
+});
+
+test('dsp subscribe: PISOUND_DSP_READ=0 sends no DSP point subscriptions', () => {
+  const saved = process.env.PISOUND_DSP_READ;
+  process.env.PISOUND_DSP_READ = '0';
+  const manager = new SoundManager({ mode: 'simulation', enableAutoPiLoop: false });
+  const sent: Buffer[] = [];
+  (manager as unknown as { soundweb: { send: (p: Buffer) => void } }).soundweb.send = (p: Buffer) => sent.push(p);
+  try {
+    manager.subscribeDspPoints();
+    assert.equal(sent.length, 0, 'PISOUND_DSP_READ=0 must send nothing from subscribeDspPoints()');
+  } finally {
+    manager.close();
+    if (saved === undefined) delete process.env.PISOUND_DSP_READ;
+    else process.env.PISOUND_DSP_READ = saved;
   }
 });
 

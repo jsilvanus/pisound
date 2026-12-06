@@ -2,6 +2,25 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { SoundManager } from '../src/manager.js';
 import type { AudioMixConfig } from '../src/types.js';
+import { MSG_SET, MSG_SET_PERCENT, decodePacket } from '../src/protocol/london-di.js';
+
+interface CapturedSend {
+  body: Buffer;
+  obj: number;
+  param: number;
+}
+
+/** Replaces the simulator's send with a recorder; returns the live array of decoded packets. */
+function captureSends(manager: SoundManager): CapturedSend[] {
+  const sent: CapturedSend[] = [];
+  const soundweb = (manager as unknown as { soundweb: { send: (p: Buffer) => void } }).soundweb;
+  soundweb.send = (packet: Buffer) => {
+    const body = decodePacket(packet);
+    assert.ok(body, 'packet must be valid');
+    sent.push({ body, obj: body.readUIntBE(4, 3), param: body.readUInt16BE(7) });
+  };
+  return sent;
+}
 
 test('mixes: default configuration contains Sali (PA), Striimi, and Web Radio', () => {
   const manager = new SoundManager({ mode: 'simulation', enableAutoPiLoop: false });
@@ -163,11 +182,55 @@ test('mixes: master volume and master mute controls', () => {
   const striimiMaster = manager.setMixMasterVolume('striimi', 90);
   assert.equal(striimiMaster.volumePercent, 90);
 
-  const striimiMute = manager.setMixMasterMute('striimi', false);
-  assert.equal(striimiMute.isMuted, false);
+  // Striimi has no master mute: throws no_master_mute and leaves the state alone.
+  assert.throws(() => manager.setMixMasterMute('striimi', true), (err: unknown) => {
+    return (err as { code?: string }).code === 'no_master_mute' && (err as Error).message === 'no_master_mute';
+  });
+  assert.equal(manager.getMixMasterState('striimi')?.isMuted, false);
 
   const states = manager.getMixMasterStates();
   const s = states.find((m) => m.id === 'sali')!;
   assert.equal(s.volumePercent, 70);
   assert.equal(s.isMuted, true);
+  manager.close();
+});
+
+test('mixes: Sali master is the Mic Mixer main fader (obj 260 param 20000 / 20001)', () => {
+  const manager = new SoundManager({ mode: 'simulation', enableAutoPiLoop: false });
+  const sent = captureSends(manager);
+
+  manager.setMixMasterVolume('sali', 55);
+  assert.equal(sent.length, 1);
+  assert.equal(sent[0]!.body[0], MSG_SET_PERCENT);
+  assert.equal(sent[0]!.obj, 260);
+  assert.equal(sent[0]!.param, 20000, 'must not touch param 0 (Saarnatuoli channel 1 gain)');
+
+  sent.length = 0;
+  manager.setMixMasterMute('sali', true);
+  assert.equal(sent.length, 1);
+  assert.equal(sent[0]!.body[0], MSG_SET);
+  assert.equal(sent[0]!.obj, 260);
+  assert.equal(sent[0]!.param, 20001);
+  manager.close();
+});
+
+test('mixes: Striimi master has no mute and sends nothing when muted', () => {
+  const manager = new SoundManager({ mode: 'simulation', enableAutoPiLoop: false });
+  const sent = captureSends(manager);
+
+  assert.equal(manager.getMixes().find((m) => m.id === 'striimi')?.masterMuteParamId, undefined);
+  assert.throws(() => manager.setMixMasterMute('striimi', true), /no_master_mute/);
+  assert.equal(sent.length, 0);
+  manager.close();
+});
+
+test('mixes: Web Radio master mute is RADIO VOL (obj 360 param 1)', () => {
+  const manager = new SoundManager({ mode: 'simulation', enableAutoPiLoop: false });
+  const sent = captureSends(manager);
+
+  manager.setMixMasterMute('webradio', true);
+  assert.equal(sent.length, 1);
+  assert.equal(sent[0]!.obj, 360);
+  assert.equal(sent[0]!.param, 1);
+  manager.close();
 });
