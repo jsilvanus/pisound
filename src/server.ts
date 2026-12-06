@@ -388,7 +388,16 @@ export function createServer(options: ServerOptions = {}): {
     manager.on('preset_change', onPresetChange);
     manager.on('bulk_change', onBulkChange);
     manager.on('mix_master_change', onMixMasterChange);
+    const onDspValue = (value: unknown) => {
+      reply.raw.write(`event: dsp_value\ndata: ${JSON.stringify(value)}\n\n`);
+    };
+
+    manager.on('mic_change', onMicChange);
+    manager.on('preset_change', onPresetChange);
+    manager.on('bulk_change', onBulkChange);
+    manager.on('mix_master_change', onMixMasterChange);
     manager.on('mix_channel_change', onMixChannelChange);
+    manager.on('dsp_value', onDspValue);
 
     req.raw.on('close', () => {
       manager.off('mic_change', onMicChange);
@@ -396,6 +405,7 @@ export function createServer(options: ServerOptions = {}): {
       manager.off('bulk_change', onBulkChange);
       manager.off('mix_master_change', onMixMasterChange);
       manager.off('mix_channel_change', onMixChannelChange);
+      manager.off('dsp_value', onDspValue);
     });
   });
 

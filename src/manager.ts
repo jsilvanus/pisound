@@ -36,6 +36,18 @@ import {
 } from './protocol/london-di.js';
 import { SoundwebClient } from './soundweb/client.js';
 import { SoundwebSimulator } from './soundweb/simulator.js';
+import { DSP_POINTS, objectIdBytes } from './dsp/points.js';
+import { DspValueCache } from './dsp/values.js';
+
+/** Rate for the read-only DSP subscriptions (non-meter points), in ms. */
+const DSP_SUBSCRIBE_RATE_MS = 100;
+/** Default meter subscription rate, used when PISOUND_DSP_METER_MS is unset or invalid. */
+const DSP_METER_RATE_MS_DEFAULT = 500;
+
+function parsePositiveInt(raw: string | undefined, fallback: number): number {
+  const n = raw === undefined ? NaN : Number(raw);
+  return Number.isInteger(n) && n > 0 ? n : fallback;
+}
 
 export interface SoundManagerOptions {
   mode?: 'production' | 'simulation';
@@ -57,6 +69,7 @@ export class SoundManager extends EventEmitter {
   private soundweb: SoundwebClient | SoundwebSimulator;
   private autoPiTimer: NodeJS.Timeout | null = null;
   private channelHoldTimers = new Map<string, number>();
+  private readonly dspCache = new DspValueCache();
 
   constructor(options: SoundManagerOptions = {}) {
     super();
@@ -182,6 +195,11 @@ export class SoundManager extends EventEmitter {
 
   public getMode(): 'production' | 'simulation' {
     return this.mode;
+  }
+
+  /** Latest raw / percent values seen for DSP catalog points (fed by subscriptions). */
+  public getDspCache(): DspValueCache {
+    return this.dspCache;
   }
 
   public getSoundwebStatus(): SoundwebConnectionStatus {
@@ -814,11 +832,17 @@ export class SoundManager extends EventEmitter {
     // When connection is established with live DSP, subscribe to live channel state & mix levels
     this.soundweb.on('connected', () => {
       this.subscribeLiveDspState();
+      this.subscribeDspPoints();
     });
 
     // Two-way synchronization: handle parameter changes arriving from physical DSP (AMX, iPad Mika)
     this.soundweb.on('message', (body: Buffer) => {
       this.handleIncomingLondonDi(body);
+      const point = this.dspCache.applyLondonDiMessage(body);
+      if (point) {
+        const item = this.dspCache.item(point);
+        if (item) this.emit('dsp_value', item);
+      }
     });
 
     if (this.soundweb instanceof SoundwebSimulator) {
@@ -870,6 +894,34 @@ export class SoundManager extends EventEmitter {
       const muteParam = gainParam + 1;
       this.soundweb.send(buildSubscribePercentPacket(gainParam, rateMs, nodeId, objId));
       this.soundweb.send(buildSubscribeStatePacket(muteParam, rateMs, nodeId, objId));
+    }
+  }
+
+  /**
+   * Read-only subscriptions for every DSP catalog point (raw SUBSCRIBE 0x89 and SUBSCRIBE PERCENT 0x8E).
+   * Meters are subscribed only when PISOUND_DSP_METERS=1, at PISOUND_DSP_METER_MS (default 500 ms),
+   * with raw SUBSCRIBE only. Never sends SET, recall or string packets.
+   */
+  public subscribeDspPoints(): void {
+    const metersOn = process.env.PISOUND_DSP_METERS === '1';
+    const meterRateMs = parsePositiveInt(process.env.PISOUND_DSP_METER_MS, DSP_METER_RATE_MS_DEFAULT);
+    const seen = new Set<string>();
+
+    for (const point of DSP_POINTS) {
+      const isMeter = point.kind === 'meter';
+      if (isMeter && !metersOn) continue;
+
+      const key = `${point.objectAddress}:${point.paramId}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+
+      const objId = Buffer.from(objectIdBytes(point.objectAddress));
+      if (isMeter) {
+        this.soundweb.send(buildSubscribeStatePacket(point.paramId, meterRateMs, DEFAULT_NODE_ID, objId));
+        continue;
+      }
+      this.soundweb.send(buildSubscribeStatePacket(point.paramId, DSP_SUBSCRIBE_RATE_MS, DEFAULT_NODE_ID, objId));
+      this.soundweb.send(buildSubscribePercentPacket(point.paramId, DSP_SUBSCRIBE_RATE_MS, DEFAULT_NODE_ID, objId));
     }
   }
 

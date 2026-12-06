@@ -162,19 +162,25 @@ export class DspValueCache {
     return point;
   }
 
+  /** Decoded view of the cached value for one catalog point, or undefined if none has been seen. */
+  item(point: DspPoint): DspSnapshotItem | undefined {
+    const entry = this.get(point);
+    if (!entry) return undefined;
+    return {
+      pointId: point.id,
+      raw: entry.raw,
+      percent: entry.percent,
+      value: decodeValue(point, entry.raw),
+      at: entry.at,
+    };
+  }
+
   /** One item per catalog point that has a cached value, in catalog order. */
   snapshot(): DspSnapshotItem[] {
     const out: DspSnapshotItem[] = [];
     for (const point of DSP_POINTS) {
-      const entry = this.get(point);
-      if (!entry) continue;
-      out.push({
-        pointId: point.id,
-        raw: entry.raw,
-        percent: entry.percent,
-        value: decodeValue(point, entry.raw),
-        at: entry.at,
-      });
+      const it = this.item(point);
+      if (it) out.push(it);
     }
     return out;
   }

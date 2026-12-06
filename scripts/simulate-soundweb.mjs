@@ -78,6 +78,47 @@ function unescapeAndVerify(buffer) {
   return { body: Buffer.from(body) };
 }
 
+/** Escapes a body and appends the XOR checksum, wrapped in STX/ETX (same framing as the pisound client). */
+function encodePacket(body) {
+  let checksum = 0;
+  for (const b of body) checksum ^= b;
+  const out = [STX];
+  const pushEscaped = (b) => {
+    if (b === STX || b === ETX || b === 0x06 || b === 0x15 || b === ESC) {
+      out.push(ESC, (b + 0x80) & 0xFF);
+    } else {
+      out.push(b);
+    }
+  };
+  for (const b of body) pushEscaped(b);
+  pushEscaped(checksum);
+  out.push(ETX);
+  return Buffer.from(out);
+}
+
+/**
+ * Stored value per object/parameter, updated by SET (0x88) and SET PERCENT (0x8D).
+ * A SUBSCRIBE (0x89) / SUBSCRIBE PERCENT (0x8E) is answered with SET / SET PERCENT carrying the stored value (default 0).
+ */
+const storedValues = new Map();
+
+function storeKey(objHex, paramId) {
+  return `${objHex}:${paramId}`;
+}
+
+function replyToSubscribe(socket, body, replyType) {
+  if (body.length < 13) return;
+  const reply = Buffer.alloc(13);
+  reply[0] = replyType;
+  body.copy(reply, 1, 1, 3); // node id
+  reply[3] = body[3];
+  body.copy(reply, 4, 4, 7); // object id
+  body.copy(reply, 7, 7, 9); // parameter id
+  const value = storedValues.get(storeKey(body.subarray(4, 7).toString('hex'), body.readUInt16BE(7))) ?? 0;
+  reply.writeUInt32BE(value, 9);
+  socket.write(encodePacket(reply));
+}
+
 const server = net.createServer((socket) => {
   const remote = `${socket.remoteAddress}:${socket.remotePort}`;
   console.log(`[BSS BLU-100 SIMULATOR] Client connected from ${remote}`);
@@ -110,17 +151,28 @@ const server = net.createServer((socket) => {
       const paramId = body.readUInt16BE(7);
       const val = body.readUInt32BE(9);
 
+      storedValues.set(storeKey(objId, paramId), val);
       const chName = CHANNEL_NAMES[paramId] || `Channel #${paramId + 1}`;
       const stateStr = val === 0 ? '\x1b[32m[ON / LIVE]\x1b[0m' : '\x1b[31m[MUTED / OFF]\x1b[0m';
       console.log(`\x1b[33m[MIC MUTE TOGGLE]\x1b[0m ${chName} -> ${stateStr}`);
     } else if (msgType === 0x8D) {
       // SET PERCENT (Fader)
+      const objId = body.subarray(4, 7).toString('hex');
       const paramId = body.readUInt16BE(7);
       const scaledVal = body.readUInt32BE(9);
+      storedValues.set(storeKey(objId, paramId), scaledVal);
       const percent = ((scaledVal / 65536) * 100).toFixed(1);
       const chIndex = paramId >= 32 ? paramId - 32 : paramId;
       const chName = CHANNEL_NAMES[chIndex] || `Channel #${chIndex + 1}`;
       console.log(`\x1b[35m[FADER ADJUST]\x1b[0m ${chName} -> \x1b[1m${percent}%\x1b[0m`);
+    } else if (msgType === 0x89) {
+      // SUBSCRIBE (state): answer with SET carrying the stored value
+      replyToSubscribe(socket, body, 0x88);
+      console.log(`[MSG] ${typeName} (${body.length} bytes) -> SET reply`);
+    } else if (msgType === 0x8E) {
+      // SUBSCRIBE PERCENT: answer with SET PERCENT carrying the stored value
+      replyToSubscribe(socket, body, 0x8D);
+      console.log(`[MSG] ${typeName} (${body.length} bytes) -> SET PERCENT reply`);
     } else {
       console.log(`[MSG] ${typeName} (${body.length} bytes)`);
     }
