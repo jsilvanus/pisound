@@ -10,6 +10,7 @@ import type {
 } from './types.js';
 import type { DspPoint } from './dsp/points.js';
 import type { DspSnapshotItem } from './dsp/values.js';
+import type { DspAuditEntry, DspProposal } from './dsp/gate.js';
 import type {
   MixerMainView,
   NamedOutputView,
@@ -103,6 +104,60 @@ function fmtMute(v: boolean | null | undefined): string {
 function fmtBypass(v: boolean | null | undefined): string {
   if (v === null || v === undefined) return '?';
   return v ? 'bypassed' : 'active';
+}
+
+
+/** Reads `--flag value`. Exits with a message when the flag is present without a value. */
+function readFlag(args: string[], flag: string): string | undefined {
+  const idx = args.indexOf(flag);
+  if (idx === -1) return undefined;
+  const value = args[idx + 1];
+  if (value === undefined || value.startsWith('--')) {
+    console.error(`${flag} needs a value.`);
+    process.exit(1);
+  }
+  return value;
+}
+
+function parseNumberFlag(raw: string, flag: string): number {
+  const n = Number(raw);
+  if (raw.trim() === '' || !Number.isFinite(n)) {
+    console.error(`${flag} must be a number, got '${raw}'.`);
+    process.exit(1);
+  }
+  return n;
+}
+
+/** Point values on the CLI: numbers (dB or Hz), or on/off/true/false/muted/unmuted as booleans. */
+function parseDspValue(raw: string): number | boolean | undefined {
+  const s = raw.trim().toLowerCase();
+  if (['on', 'true', 'muted'].includes(s)) return true;
+  if (['off', 'false', 'unmuted'].includes(s)) return false;
+  if (/^[-+]?(\d+\.?\d*|\.\d+)$/.test(s)) return Number(s);
+  return undefined;
+}
+
+/** Prints a proposal and the exact next command(s). Nothing is applied by proposing. */
+function printDspProposal(p: DspProposal): void {
+  console.log(`\x1b[33m[PROPOSED]\x1b[0m Change ${p.changeId} is NOT applied yet.`);
+  console.log(`Zones: ${p.zones.join(', ')} | confirmations required: ${p.requiredConfirmations} | expires ${p.expiresAt}`);
+  console.log(p.restatement);
+  console.log(`Restatement hash: ${p.restatementHash}`);
+  console.log(`Next:`);
+  if (p.requiresDoubleConfirmation) {
+    console.log(`  pisound dsp confirm ${p.changeId} --step 1`);
+    console.log(`  pisound dsp confirm ${p.changeId} --step 2 --hash ${p.restatementHash}`);
+  } else {
+    console.log(`  pisound dsp confirm ${p.changeId} --step 1 --hash ${p.restatementHash}`);
+  }
+}
+
+async function proposeDspChange(path: string, body: unknown): Promise<void> {
+  const res = await fetchJson<{ ok: boolean; status: string; proposal: DspProposal }>(path, {
+    method: 'POST',
+    body: JSON.stringify(body),
+  });
+  printDspProposal(res.proposal);
 }
 
 async function runDspCommand(args: string[]): Promise<void> {
@@ -221,8 +276,141 @@ async function runDspCommand(args: string[]): Promise<void> {
     return;
   }
 
+  // ---- Set API: every command below only proposes. Packets go out after `pisound dsp confirm`. ----
+
+  if (sub === 'set') {
+    const pointId = args[1];
+    const raw = args[2];
+    const value = raw === undefined ? undefined : parseDspValue(raw);
+    if (!pointId || raw === undefined || value === undefined) {
+      console.error(`Usage: pisound dsp set <pointId> <value>`);
+      console.error(`  value: a number (dB for gains, Hz for frequencies) or on|off|true|false|muted|unmuted`);
+      console.error(`  point ids: pisound dsp points --writable`);
+      process.exit(1);
+    }
+    await proposeDspChange('/api/v1/dsp/changes', { changes: [{ point: pointId, value }] });
+    return;
+  }
+
+  if (sub === 'router-set') {
+    const inN = args[1];
+    const outN = args[2];
+    const gainRaw = readFlag(args, '--gain');
+    const on = args.includes('--on');
+    const off = args.includes('--off');
+    if (!inN || !outN || (on && off) || (!on && !off && gainRaw === undefined)) {
+      console.error(`Usage: pisound dsp router-set <in 1-14> <out 1-14> [--on|--off] [--gain dB]`);
+      process.exit(1);
+    }
+    const body: { on?: boolean; gainDb?: number } = {};
+    if (on || off) body.on = on;
+    if (gainRaw !== undefined) body.gainDb = parseNumberFlag(gainRaw, '--gain');
+    await proposeDspChange(`/api/v1/dsp/router/${inN}/${outN}`, body);
+    return;
+  }
+
+  if (sub === 'sakasti-set') {
+    const gainRaw = readFlag(args, '--gain');
+    const hpfRaw = readFlag(args, '--hpf-hz');
+    const bypassRaw = readFlag(args, '--hpf-bypass');
+    const mute = args.includes('--mute');
+    const unmute = args.includes('--unmute');
+    if (bypassRaw !== undefined && bypassRaw !== 'on' && bypassRaw !== 'off') {
+      console.error(`--hpf-bypass must be on (HPF bypassed) or off (HPF active).`);
+      process.exit(1);
+    }
+    if (mute && unmute) {
+      console.error(`Use either --mute or --unmute, not both.`);
+      process.exit(1);
+    }
+    const body: { gainDb?: number; muted?: boolean; hpf?: { frequencyHz?: number; bypass?: boolean } } = {};
+    if (gainRaw !== undefined) body.gainDb = parseNumberFlag(gainRaw, '--gain');
+    if (mute || unmute) body.muted = mute;
+    if (hpfRaw !== undefined || bypassRaw !== undefined) {
+      body.hpf = {};
+      if (hpfRaw !== undefined) body.hpf.frequencyHz = parseNumberFlag(hpfRaw, '--hpf-hz');
+      if (bypassRaw !== undefined) body.hpf.bypass = bypassRaw === 'on';
+    }
+    if (Object.keys(body).length === 0) {
+      console.error(`Usage: pisound dsp sakasti-set [--gain dB] [--mute|--unmute] [--hpf-hz n] [--hpf-bypass on|off]`);
+      process.exit(1);
+    }
+    await proposeDspChange('/api/v1/dsp/sakasti', body);
+    return;
+  }
+
+  if (sub === 'video-set') {
+    const leftRaw = readFlag(args, '--left-gain');
+    const rightRaw = readFlag(args, '--right-gain');
+    const mute = args.includes('--mute');
+    const unmute = args.includes('--unmute');
+    if (mute && unmute) {
+      console.error(`Use either --mute or --unmute, not both.`);
+      process.exit(1);
+    }
+    if (leftRaw === undefined && rightRaw === undefined && !mute && !unmute) {
+      console.error(`Usage: pisound dsp video-set [--left-gain dB] [--right-gain dB] [--mute|--unmute]`);
+      console.error(`  --mute and --unmute apply to both VideoMix L and R.`);
+      process.exit(1);
+    }
+    const body: { left?: { gainDb?: number; muted?: boolean }; right?: { gainDb?: number; muted?: boolean } } = {};
+    const left: { gainDb?: number; muted?: boolean } = {};
+    const right: { gainDb?: number; muted?: boolean } = {};
+    if (leftRaw !== undefined) left.gainDb = parseNumberFlag(leftRaw, '--left-gain');
+    if (rightRaw !== undefined) right.gainDb = parseNumberFlag(rightRaw, '--right-gain');
+    if (mute || unmute) {
+      left.muted = mute;
+      right.muted = mute;
+    }
+    if (Object.keys(left).length > 0) body.left = left;
+    if (Object.keys(right).length > 0) body.right = right;
+    await proposeDspChange('/api/v1/dsp/inputs/video', body);
+    return;
+  }
+
+  if (sub === 'confirm') {
+    const changeId = args[1];
+    const stepRaw = readFlag(args, '--step');
+    const hash = readFlag(args, '--hash');
+    const step = stepRaw === undefined ? NaN : Number(stepRaw);
+    if (!changeId || (step !== 1 && step !== 2)) {
+      console.error(`Usage: pisound dsp confirm <changeId> --step 1|2 [--hash <restatementHash>]`);
+      process.exit(1);
+    }
+    const res = await fetchJson<{ ok: boolean; proposal: DspProposal }>(`/api/v1/dsp/changes/${changeId}/confirm`, {
+      method: 'POST',
+      body: JSON.stringify({ step, ...(hash !== undefined ? { restatementHash: hash } : {}) }),
+    });
+    const p = res.proposal;
+    if (p.status === 'applied') {
+      console.log(`\x1b[32m[APPLIED]\x1b[0m Change ${p.changeId} sent to the DSP.`);
+      console.log(p.restatement);
+      return;
+    }
+    console.log(`\x1b[33m[STEP ${step} RECORDED]\x1b[0m Change ${p.changeId} is NOT applied yet.`);
+    console.log(p.restatement);
+    console.log(`Next: pisound dsp confirm ${p.changeId} --step ${p.confirmationsDone + 1} --hash ${p.restatementHash}`);
+    return;
+  }
+
+  if (sub === 'changes') {
+    const res = await fetchJson<{ mode: string; changes: DspProposal[]; audit: DspAuditEntry[] }>('/api/v1/dsp/changes');
+    console.log(`\n\x1b[1m=== DSP CHANGES (write mode: ${res.mode}) ===\x1b[0m`);
+    if (res.changes.length === 0) console.log('  No proposals.');
+    for (const c of res.changes) {
+      console.log(`  ${c.changeId} [${c.status}] confirmations ${c.confirmationsDone}/${c.requiredConfirmations} zones ${c.zones.join(',')} expires ${c.expiresAt}`);
+      console.log(`    ${c.restatement.split('\n').join('\n    ')}`);
+    }
+    console.log(`\n\x1b[1mAudit (last 20)\x1b[0m`);
+    for (const e of res.audit.slice(-20)) {
+      console.log(`  ${e.at} ${e.action.padEnd(8)} ${(e.changeId ?? '-').slice(0, 8).padEnd(8)} ${e.detail}`);
+    }
+    console.log();
+    return;
+  }
+
   console.error(
-    `Usage: pisound dsp <points [--zone z] [--writable] | values | router | outputs | sakasti | video>`,
+    `Usage: pisound dsp <points [--zone z] [--writable] | values | router | outputs | sakasti | video | set | router-set | sakasti-set | video-set | confirm | changes>`,
   );
   process.exit(1);
 }
@@ -602,6 +790,16 @@ Usage:
   pisound dsp outputs                      Named outputs: Main L/R, SUB, Sakasti, monitors, delays, radio, streams
   pisound dsp sakasti                      Sakasti/Seimi gain, mute, HPF and EQ bands
   pisound dsp video                        VideoMix L/R input gain, mute and meter
+  pisound dsp set <pointId> <value>        Propose one change (value: dB/Hz number, or on|off|muted|unmuted). Not applied yet
+  pisound dsp router-set <in> <out> [--on|--off] [--gain dB]
+                                           Propose a router crosspoint change (in/out 1-14)
+  pisound dsp sakasti-set [--gain dB] [--mute|--unmute] [--hpf-hz n] [--hpf-bypass on|off]
+                                           Propose Sakasti/Seimi changes (--hpf-bypass on = HPF bypassed)
+  pisound dsp video-set [--left-gain dB] [--right-gain dB] [--mute|--unmute]
+                                           Propose VideoMix L/R changes (--mute applies to both)
+  pisound dsp confirm <changeId> --step 1|2 [--hash h]
+                                           Confirm a proposal. PA changes need step 1, then step 2 with --hash
+  pisound dsp changes                      List proposals and the audit log
 `);
 }
 

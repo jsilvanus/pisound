@@ -1,7 +1,14 @@
 import fastify, { type FastifyInstance, type FastifyReply } from 'fastify';
 import { SoundManager } from './manager.js';
-import { DspGateError, type DspGateErrorCode } from './dsp/gate.js';
+import { DspGateError, type ChangeItem, type DspGateErrorCode } from './dsp/gate.js';
 import type { DspZone } from './dsp/points.js';
+import {
+  DspSetError,
+  pointChangesFromBody,
+  routerChangesFromBody,
+  sakastiChangesFromBody,
+  videoChangesFromBody,
+} from './dsp/set-api.js';
 import {
   DSP_ZONES,
   buildOutputsView,
@@ -50,6 +57,9 @@ const GATE_HTTP_STATUS: Record<DspGateErrorCode, number> = {
 function replyGateError(reply: FastifyReply, err: unknown) {
   if (err instanceof DspGateError) {
     return reply.status(GATE_HTTP_STATUS[err.code]).send({ error: err.code, message: err.message });
+  }
+  if (err instanceof DspSetError) {
+    return reply.status(400).send({ error: err.code, message: err.message });
   }
   const message = err instanceof Error ? err.message : String(err);
   return reply.status(400).send({ error: message });
@@ -333,6 +343,33 @@ export function createServer(options: ServerOptions = {}): {
         return replyGateError(reply, err);
       }
     }
+  );
+
+  // 17b2. DSP set API. Every route below only PROPOSES a change (202). Nothing is sent from here:
+  // packets go out only from the gate's final confirmation (POST /api/v1/dsp/changes/:id/confirm).
+  const proposeDsp = (reply: FastifyReply, build: () => ChangeItem[]) => {
+    try {
+      const proposal = manager.getDspGate().propose(build());
+      return reply.status(202).send({ ok: true, status: 'pending', proposal });
+    } catch (err: unknown) {
+      return replyGateError(reply, err);
+    }
+  };
+
+  app.post('/api/v1/dsp/changes', async (req, reply) =>
+    proposeDsp(reply, () => pointChangesFromBody(req.body))
+  );
+
+  app.post('/api/v1/dsp/sakasti', async (req, reply) =>
+    proposeDsp(reply, () => sakastiChangesFromBody(req.body))
+  );
+
+  app.post<{ Params: { in: string; out: string } }>('/api/v1/dsp/router/:in/:out', async (req, reply) =>
+    proposeDsp(reply, () => routerChangesFromBody(req.params.in, req.params.out, req.body))
+  );
+
+  app.post('/api/v1/dsp/inputs/video', async (req, reply) =>
+    proposeDsp(reply, () => videoChangesFromBody(req.body))
   );
 
   // 17c. DSP change gate: proposals (newest first) and audit log.
