@@ -8,6 +8,16 @@ import type {
   MixMasterState,
   SystemSoundSnapshot,
 } from './types.js';
+import type { DspPoint } from './dsp/points.js';
+import type { DspSnapshotItem } from './dsp/values.js';
+import type { DspAuditEntry, DspProposal } from './dsp/gate.js';
+import type {
+  MixerMainView,
+  NamedOutputView,
+  RouterView,
+  SakastiView,
+  VideoChannelView,
+} from './dsp/views.js';
 
 const API_BASE = process.env.PISOUND_API_URL || 'http://127.0.0.1:3105';
 
@@ -72,6 +82,337 @@ function printStatusTable(snapshot: SystemSoundSnapshot): void {
   printGroup('LANGATTOMAT KAPULAMIKROFONIT (1-4):', handhelds);
   printGroup('LANGATTOMAT MADONNAMIKROFONIT (5-14):', madonnas);
   printGroup('KIINTEÄT MIKROFONIT (1-12+):', wired);
+}
+
+const DSP_CELL_ON = '●';
+const DSP_CELL_OFF = '·';
+const DSP_CELL_UNKNOWN = '?';
+
+function fmtDb(v: number | null | undefined): string {
+  return v === null || v === undefined ? '?' : `${v.toFixed(1)} dB`;
+}
+
+function fmtHz(v: number | null | undefined): string {
+  return v === null || v === undefined ? '?' : `${v.toFixed(1)} Hz`;
+}
+
+function fmtMute(v: boolean | null | undefined): string {
+  if (v === null || v === undefined) return '?';
+  return v ? '\x1b[31mMUTED\x1b[0m' : '\x1b[32mopen\x1b[0m';
+}
+
+function fmtBypass(v: boolean | null | undefined): string {
+  if (v === null || v === undefined) return '?';
+  return v ? 'bypassed' : 'active';
+}
+
+
+/** Reads `--flag value`. Exits with a message when the flag is present without a value. */
+function readFlag(args: string[], flag: string): string | undefined {
+  const idx = args.indexOf(flag);
+  if (idx === -1) return undefined;
+  const value = args[idx + 1];
+  if (value === undefined || value.startsWith('--')) {
+    console.error(`${flag} needs a value.`);
+    process.exit(1);
+  }
+  return value;
+}
+
+function parseNumberFlag(raw: string, flag: string): number {
+  const n = Number(raw);
+  if (raw.trim() === '' || !Number.isFinite(n)) {
+    console.error(`${flag} must be a number, got '${raw}'.`);
+    process.exit(1);
+  }
+  return n;
+}
+
+/** Point values on the CLI: numbers (dB or Hz), or on/off/true/false/muted/unmuted as booleans. */
+function parseDspValue(raw: string): number | boolean | undefined {
+  const s = raw.trim().toLowerCase();
+  if (['on', 'true', 'muted'].includes(s)) return true;
+  if (['off', 'false', 'unmuted'].includes(s)) return false;
+  if (/^[-+]?(\d+\.?\d*|\.\d+)$/.test(s)) return Number(s);
+  return undefined;
+}
+
+/** Prints a proposal and the exact next command(s). Nothing is applied by proposing. */
+function printDspProposal(p: DspProposal): void {
+  console.log(`\x1b[33m[PROPOSED]\x1b[0m Change ${p.changeId} is NOT applied yet.`);
+  console.log(`Zones: ${p.zones.join(', ')} | confirmations required: ${p.requiredConfirmations} | expires ${p.expiresAt}`);
+  console.log(p.restatement);
+  console.log(`Restatement hash: ${p.restatementHash}`);
+  console.log(`Next:`);
+  if (p.requiresDoubleConfirmation) {
+    console.log(`  pisound dsp confirm ${p.changeId} --step 1`);
+    console.log(`  pisound dsp confirm ${p.changeId} --step 2 --hash ${p.restatementHash}`);
+  } else {
+    console.log(`  pisound dsp confirm ${p.changeId} --step 1 --hash ${p.restatementHash}`);
+  }
+}
+
+async function proposeDspChange(path: string, body: unknown): Promise<void> {
+  const res = await fetchJson<{ ok: boolean; status: string; proposal: DspProposal }>(path, {
+    method: 'POST',
+    body: JSON.stringify(body),
+  });
+  printDspProposal(res.proposal);
+}
+
+async function runDspCommand(args: string[]): Promise<void> {
+  const sub = args[0];
+
+  if (sub === 'points') {
+    const params = new URLSearchParams();
+    const zoneIdx = args.indexOf('--zone');
+    if (zoneIdx !== -1) {
+      const zone = args[zoneIdx + 1];
+      if (!zone || zone.startsWith('--')) {
+        console.error(`Usage: pisound dsp points [--zone <pa|sakasti|stream|radio|input|meter>] [--writable]`);
+        process.exit(1);
+      }
+      params.set('zone', zone);
+    }
+    if (args.includes('--writable')) params.set('writable', 'true');
+    const query = params.toString() ? `?${params.toString()}` : '';
+    const res = await fetchJson<{ points: DspPoint[] }>(`/api/v1/dsp/points${query}`);
+    console.log(`\n\x1b[1m=== DSP POINTS (${res.points.length}) ===\x1b[0m`);
+    for (const p of res.points) {
+      const flags = `${p.writable ? 'rw' : 'ro'}${p.verified ? '' : ' unverified'}`;
+      console.log(`  ${p.id.padEnd(28)} ${p.zone.padEnd(8)} ${p.kind.padEnd(10)} ${flags.padEnd(14)} ${p.label}`);
+    }
+    console.log();
+    return;
+  }
+
+  if (sub === 'values') {
+    const res = await fetchJson<{ values: DspSnapshotItem[]; at: string }>('/api/v1/dsp/values');
+    console.log(`\n\x1b[1m=== DSP VALUES (${res.values.length}) at ${res.at} ===\x1b[0m`);
+    if (res.values.length === 0) {
+      console.log('  No values read yet (DSP offline, or no subscription answer received).');
+    }
+    for (const v of res.values) {
+      const shown = typeof v.value === 'number' ? v.value.toFixed(2) : v.value === null ? '-' : String(v.value);
+      console.log(
+        `  ${v.pointId.padEnd(28)} ${shown.padStart(12)}  raw=${v.raw === undefined ? '-' : v.raw}  pct=${v.percent === undefined ? '-' : v.percent.toFixed(2)}`,
+      );
+    }
+    console.log();
+    return;
+  }
+
+  if (sub === 'router') {
+    const res = await fetchJson<RouterView>('/api/v1/dsp/router');
+    const byKey = new Map(res.crosspoints.map((c) => [`${c.in}:${c.out}`, c]));
+    const cell = (inN: number, outN: number): string => {
+      const on = byKey.get(`${inN}:${outN}`)?.on;
+      if (on === null || on === undefined) return DSP_CELL_UNKNOWN;
+      return on ? DSP_CELL_ON : DSP_CELL_OFF;
+    };
+    console.log(`\n\x1b[1m=== DSP ROUTER P71 (rows: inputs, columns: outputs) ===\x1b[0m`);
+    console.log(`${' '.repeat(15)}${res.outputs.map((o) => String(o.n).padStart(3)).join('')}`);
+    for (const i of res.inputs) {
+      const cells = res.outputs.map((o) => `  ${cell(i.n, o.n)}`).join('');
+      console.log(`${String(i.n).padStart(2)} ${i.name.padEnd(12)}${cells}`);
+    }
+    console.log(`\nLegend: ${DSP_CELL_ON} on   ${DSP_CELL_OFF} off   ${DSP_CELL_UNKNOWN} not read yet`);
+    console.log(`Outputs:`);
+    for (const o of res.outputs) {
+      console.log(`  ${String(o.n).padStart(2)} ${o.name.padEnd(18)} [${o.zone}]`);
+    }
+    console.log();
+    return;
+  }
+
+  if (sub === 'outputs') {
+    const res = await fetchJson<{ outputs: NamedOutputView[]; mixerMains: MixerMainView[] }>('/api/v1/dsp/outputs');
+    console.log(`\n\x1b[1m=== DSP NAMED OUTPUTS ===\x1b[0m`);
+    for (const o of res.outputs) {
+      const parts: string[] = [];
+      if ('gainDb' in o) parts.push(`gain ${fmtDb(o.gainDb)}`);
+      if ('masterGainDb' in o) parts.push(`master ${fmtDb(o.masterGainDb)}`);
+      if ('muted' in o) parts.push(`mute ${fmtMute(o.muted)}`);
+      if ('gainMuted' in o) parts.push(`gain-stage mute ${fmtMute(o.gainMuted)}`);
+      if ('meterDb' in o) parts.push(`meter ${fmtDb(o.meterDb)}`);
+      if ('delayRaw' in o) parts.push(`delay raw ${o.delayRaw ?? '?'}`);
+      const sources = o.sources === null ? '?' : o.sources.length > 0 ? o.sources.join(', ') : '(none)';
+      console.log(`  ${o.name.padEnd(18)} [${o.zone}] ${parts.join(' | ')}`);
+      console.log(`    sources: ${sources}`);
+    }
+    console.log(`\n\x1b[1mMixer mains (router inputs, not outputs)\x1b[0m`);
+    for (const m of res.mixerMains) {
+      console.log(`  ${m.id.padEnd(14)} ${m.label}: gain ${fmtDb(m.gainDb)} | ${fmtMute(m.muted)}`);
+    }
+    console.log();
+    return;
+  }
+
+  if (sub === 'sakasti') {
+    const res = await fetchJson<SakastiView>('/api/v1/dsp/sakasti');
+    console.log(`\n\x1b[1m=== SAKASTI / SEIMI ===\x1b[0m`);
+    console.log(`Gain: ${fmtDb(res.gainDb)} | ${fmtMute(res.muted)}`);
+    console.log(`HPF:  ${fmtBypass(res.hpf.bypass)} | ${fmtHz(res.hpf.frequencyHz)}`);
+    console.log(`EQ bands:`);
+    for (const b of res.eq) {
+      const boost = b.boostCutRaw === null ? '?' : String(b.boostCutRaw);
+      const width = b.widthRaw === null ? '?' : String(b.widthRaw);
+      console.log(`  band ${b.band}: ${fmtBypass(b.bypass).padEnd(9)} ${fmtHz(b.frequencyHz).padStart(12)}  boost/cut raw ${boost}  width raw ${width}`);
+    }
+    console.log(`\nNote: ${res.note}\n`);
+    return;
+  }
+
+  if (sub === 'video') {
+    const res = await fetchJson<{ left: VideoChannelView; right: VideoChannelView }>('/api/v1/dsp/inputs/video');
+    console.log(`\n\x1b[1m=== VIDEOMIX INPUTS (card C ch3/ch4) ===\x1b[0m`);
+    for (const [label, ch] of [
+      ['VideoMix L', res.left],
+      ['VideoMix R', res.right],
+    ] as const) {
+      console.log(`  ${label.padEnd(12)} gain ${fmtDb(ch.gainDb)} | ${fmtMute(ch.muted)} | meter ${fmtDb(ch.meterDb)}`);
+    }
+    console.log();
+    return;
+  }
+
+  // ---- Set API: every command below only proposes. Packets go out after `pisound dsp confirm`. ----
+
+  if (sub === 'set') {
+    const pointId = args[1];
+    const raw = args[2];
+    const value = raw === undefined ? undefined : parseDspValue(raw);
+    if (!pointId || raw === undefined || value === undefined) {
+      console.error(`Usage: pisound dsp set <pointId> <value>`);
+      console.error(`  value: a number (dB for gains, Hz for frequencies) or on|off|true|false|muted|unmuted`);
+      console.error(`  point ids: pisound dsp points --writable`);
+      process.exit(1);
+    }
+    await proposeDspChange('/api/v1/dsp/changes', { changes: [{ point: pointId, value }] });
+    return;
+  }
+
+  if (sub === 'router-set') {
+    const inN = args[1];
+    const outN = args[2];
+    const gainRaw = readFlag(args, '--gain');
+    const on = args.includes('--on');
+    const off = args.includes('--off');
+    if (!inN || !outN || (on && off) || (!on && !off && gainRaw === undefined)) {
+      console.error(`Usage: pisound dsp router-set <in 1-14> <out 1-14> [--on|--off] [--gain dB]`);
+      process.exit(1);
+    }
+    const body: { on?: boolean; gainDb?: number } = {};
+    if (on || off) body.on = on;
+    if (gainRaw !== undefined) body.gainDb = parseNumberFlag(gainRaw, '--gain');
+    await proposeDspChange(`/api/v1/dsp/router/${inN}/${outN}`, body);
+    return;
+  }
+
+  if (sub === 'sakasti-set') {
+    const gainRaw = readFlag(args, '--gain');
+    const hpfRaw = readFlag(args, '--hpf-hz');
+    const bypassRaw = readFlag(args, '--hpf-bypass');
+    const mute = args.includes('--mute');
+    const unmute = args.includes('--unmute');
+    if (bypassRaw !== undefined && bypassRaw !== 'on' && bypassRaw !== 'off') {
+      console.error(`--hpf-bypass must be on (HPF bypassed) or off (HPF active).`);
+      process.exit(1);
+    }
+    if (mute && unmute) {
+      console.error(`Use either --mute or --unmute, not both.`);
+      process.exit(1);
+    }
+    const body: { gainDb?: number; muted?: boolean; hpf?: { frequencyHz?: number; bypass?: boolean } } = {};
+    if (gainRaw !== undefined) body.gainDb = parseNumberFlag(gainRaw, '--gain');
+    if (mute || unmute) body.muted = mute;
+    if (hpfRaw !== undefined || bypassRaw !== undefined) {
+      body.hpf = {};
+      if (hpfRaw !== undefined) body.hpf.frequencyHz = parseNumberFlag(hpfRaw, '--hpf-hz');
+      if (bypassRaw !== undefined) body.hpf.bypass = bypassRaw === 'on';
+    }
+    if (Object.keys(body).length === 0) {
+      console.error(`Usage: pisound dsp sakasti-set [--gain dB] [--mute|--unmute] [--hpf-hz n] [--hpf-bypass on|off]`);
+      process.exit(1);
+    }
+    await proposeDspChange('/api/v1/dsp/sakasti', body);
+    return;
+  }
+
+  if (sub === 'video-set') {
+    const leftRaw = readFlag(args, '--left-gain');
+    const rightRaw = readFlag(args, '--right-gain');
+    const mute = args.includes('--mute');
+    const unmute = args.includes('--unmute');
+    if (mute && unmute) {
+      console.error(`Use either --mute or --unmute, not both.`);
+      process.exit(1);
+    }
+    if (leftRaw === undefined && rightRaw === undefined && !mute && !unmute) {
+      console.error(`Usage: pisound dsp video-set [--left-gain dB] [--right-gain dB] [--mute|--unmute]`);
+      console.error(`  --mute and --unmute apply to both VideoMix L and R.`);
+      process.exit(1);
+    }
+    const body: { left?: { gainDb?: number; muted?: boolean }; right?: { gainDb?: number; muted?: boolean } } = {};
+    const left: { gainDb?: number; muted?: boolean } = {};
+    const right: { gainDb?: number; muted?: boolean } = {};
+    if (leftRaw !== undefined) left.gainDb = parseNumberFlag(leftRaw, '--left-gain');
+    if (rightRaw !== undefined) right.gainDb = parseNumberFlag(rightRaw, '--right-gain');
+    if (mute || unmute) {
+      left.muted = mute;
+      right.muted = mute;
+    }
+    if (Object.keys(left).length > 0) body.left = left;
+    if (Object.keys(right).length > 0) body.right = right;
+    await proposeDspChange('/api/v1/dsp/inputs/video', body);
+    return;
+  }
+
+  if (sub === 'confirm') {
+    const changeId = args[1];
+    const stepRaw = readFlag(args, '--step');
+    const hash = readFlag(args, '--hash');
+    const step = stepRaw === undefined ? NaN : Number(stepRaw);
+    if (!changeId || (step !== 1 && step !== 2)) {
+      console.error(`Usage: pisound dsp confirm <changeId> --step 1|2 [--hash <restatementHash>]`);
+      process.exit(1);
+    }
+    const res = await fetchJson<{ ok: boolean; proposal: DspProposal }>(`/api/v1/dsp/changes/${changeId}/confirm`, {
+      method: 'POST',
+      body: JSON.stringify({ step, ...(hash !== undefined ? { restatementHash: hash } : {}) }),
+    });
+    const p = res.proposal;
+    if (p.status === 'applied') {
+      console.log(`\x1b[32m[APPLIED]\x1b[0m Change ${p.changeId} sent to the DSP.`);
+      console.log(p.restatement);
+      return;
+    }
+    console.log(`\x1b[33m[STEP ${step} RECORDED]\x1b[0m Change ${p.changeId} is NOT applied yet.`);
+    console.log(p.restatement);
+    console.log(`Next: pisound dsp confirm ${p.changeId} --step ${p.confirmationsDone + 1} --hash ${p.restatementHash}`);
+    return;
+  }
+
+  if (sub === 'changes') {
+    const res = await fetchJson<{ mode: string; changes: DspProposal[]; audit: DspAuditEntry[] }>('/api/v1/dsp/changes');
+    console.log(`\n\x1b[1m=== DSP CHANGES (write mode: ${res.mode}) ===\x1b[0m`);
+    if (res.changes.length === 0) console.log('  No proposals.');
+    for (const c of res.changes) {
+      console.log(`  ${c.changeId} [${c.status}] confirmations ${c.confirmationsDone}/${c.requiredConfirmations} zones ${c.zones.join(',')} expires ${c.expiresAt}`);
+      console.log(`    ${c.restatement.split('\n').join('\n    ')}`);
+    }
+    console.log(`\n\x1b[1mAudit (last 20)\x1b[0m`);
+    for (const e of res.audit.slice(-20)) {
+      console.log(`  ${e.at} ${e.action.padEnd(8)} ${(e.changeId ?? '-').slice(0, 8).padEnd(8)} ${e.detail}`);
+    }
+    console.log();
+    return;
+  }
+
+  console.error(
+    `Usage: pisound dsp <points [--zone z] [--writable] | values | router | outputs | sakasti | video | set | router-set | sakasti-set | video-set | confirm | changes>`,
+  );
+  process.exit(1);
 }
 
 export async function runCli(): Promise<void> {
@@ -399,16 +740,25 @@ export async function runCli(): Promise<void> {
     process.exit(1);
   }
 
+  if (command === 'dsp') {
+    await runDspCommand(args.slice(1));
+    return;
+  }
+
   if (command === 'preset') {
     const target = args[1];
     if (!target) {
       console.error(`Usage: pisound preset <normal | mixer | open | mute | <number>>`);
       process.exit(1);
     }
-    const res = await fetchJson<{ ok: boolean; preset: { name: string; id: number } }>(`/api/v1/presets/${target}`, {
+    const res = await fetchJson<{ ok: boolean; status: string; proposal: { changeId: string; restatement: string; restatementHash: string; requiredConfirmations: number } }>(`/api/v1/presets/${target}`, {
       method: 'POST',
     });
-    console.log(`\x1b[32m[OK]\x1b[0m Recalled preset: \x1b[1m${res.preset.name}\x1b[0m (ID #${res.preset.id})`);
+    const p = res.proposal;
+    console.log(`\x1b[33m[PROPOSED]\x1b[0m Preset recall is NOT applied yet. Change ${p.changeId}`);
+    console.log(p.restatement);
+    console.log(`Confirmations required: ${p.requiredConfirmations}. Restatement hash: ${p.restatementHash}`);
+    console.log(`Confirm with POST /api/v1/dsp/changes/${p.changeId}/confirm {"step":1} then {"step":${p.requiredConfirmations},"restatementHash":"${p.restatementHash}"}`);
     return;
   }
 
@@ -434,6 +784,22 @@ Usage:
   pisound wireless mute-all                Instantly mute all wireless mics
   pisound wireless all-on                  Unmute all wireless mics
   pisound preset <normal|mixer|open|mute>  Recall an audio routing preset
+  pisound dsp points [--zone z] [--writable] List DSP point catalog (zones: pa, sakasti, stream, radio, input, meter)
+  pisound dsp values                       Show cached DSP values (decoded, with raw)
+  pisound dsp router                       14x14 router matrix (● on, · off, ? not read)
+  pisound dsp outputs                      Named outputs: Main L/R, SUB, Sakasti, monitors, delays, radio, streams
+  pisound dsp sakasti                      Sakasti/Seimi gain, mute, HPF and EQ bands
+  pisound dsp video                        VideoMix L/R input gain, mute and meter
+  pisound dsp set <pointId> <value>        Propose one change (value: dB/Hz number, or on|off|muted|unmuted). Not applied yet
+  pisound dsp router-set <in> <out> [--on|--off] [--gain dB]
+                                           Propose a router crosspoint change (in/out 1-14)
+  pisound dsp sakasti-set [--gain dB] [--mute|--unmute] [--hpf-hz n] [--hpf-bypass on|off]
+                                           Propose Sakasti/Seimi changes (--hpf-bypass on = HPF bypassed)
+  pisound dsp video-set [--left-gain dB] [--right-gain dB] [--mute|--unmute]
+                                           Propose VideoMix L/R changes (--mute applies to both)
+  pisound dsp confirm <changeId> --step 1|2 [--hash h]
+                                           Confirm a proposal. PA changes need step 1, then step 2 with --hash
+  pisound dsp changes                      List proposals and the audit log
 `);
 }
 

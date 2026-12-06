@@ -109,13 +109,24 @@ test('server: supports multi-mix REST routes with Sali toggle and Striimi gain',
   assert.equal(masterVolRes.statusCode, 200);
   assert.equal(masterVolRes.json().master.volumePercent, 92);
 
+  // Striimi has no master mute (P71 has no output mute): 409, and the state is untouched.
   const masterMuteRes = await app.inject({
     method: 'POST',
     url: '/api/v1/mixes/striimi/master/mute',
     payload: { muted: true },
   });
-  assert.equal(masterMuteRes.statusCode, 200);
-  assert.equal(masterMuteRes.json().master.isMuted, true);
+  assert.equal(masterMuteRes.statusCode, 409);
+  assert.deepEqual(masterMuteRes.json(), { error: 'no_master_mute' });
+  assert.equal(manager.getMixMasterState('striimi')?.isMuted, false);
+
+  // Sali does have a master mute.
+  const saliMuteRes = await app.inject({
+    method: 'POST',
+    url: '/api/v1/mixes/sali/master/mute',
+    payload: { muted: true },
+  });
+  assert.equal(saliMuteRes.statusCode, 200);
+  assert.equal(saliMuteRes.json().master.isMuted, true);
 
   await stop();
 });

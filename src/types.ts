@@ -15,7 +15,9 @@ export interface AudioMixConfig {
   defaultEnabled: boolean; // default channel routing if not explicitly set
   nodeId?: number; // BSS Soundweb Node ID
   objectId?: number[]; // 3-byte BSS Soundweb Object ID
-  masterParamId?: number;
+  masterParamId?: number; // Gain param of the master fader (percent SET)
+  masterMuteParamId?: number; // Mute param of the master; undefined = mix has no master mute
+  note?: string; // Free-text note shown to operators (e.g. what the master really controls)
 }
 
 export interface MixMasterState {
@@ -34,18 +36,20 @@ export interface ChannelMixSend {
 export const DEFAULT_MIXES: AudioMixConfig[] = [
   {
     id: 'sali',
-    name: 'Sali (Kirkkosali PA)',
+    name: 'Puhemikit (Mic Mixer, ei Sali-pääsumma)',
     controlType: 'gain', // Full per-channel gain faders + mute (matches iPad Mixer.xml & Langattomat.xml)
     hasMasterFader: true,
     defaultMasterVolume: 80,
     defaultEnabled: true,
     nodeId: 1,
     objectId: [0x00, 0x01, 0x04], // Mic Mixer (Obj 260)
-    masterParamId: 0,
+    masterParamId: 20000, // Mic Mixer Main Gain (class 320, not channel 1 gain)
+    masterMuteParamId: 20001, // Mic Mixer Main Mute
+    note: 'Mic Mixer main fader (Obj 260 param 20000/20001). The final PA sum is P72 Obj 361 (Main L/R), read only, see /api/v1/dsp.',
   },
   {
     id: 'striimi',
-    name: 'Striimi (YouTube / Broadcast)',
+    name: 'Striimi (Mic Mixer → StreamL)',
     controlType: 'gain', // Full per-channel gain fader + mute
     hasMasterFader: true,
     defaultMasterVolume: 85,
@@ -53,6 +57,7 @@ export const DEFAULT_MIXES: AudioMixConfig[] = [
     nodeId: 1,
     objectId: [0x00, 0x01, 0x4e], // Matrix Router P71 (Obj 334) -> StreamL / StreamR
     masterParamId: 17920, // P71 Output 13 Gain (StreamL master cross-point from Mic Mixer/inputs)
+    // No masterMuteParamId: P71 has no output mute, so the Striimi master cannot be muted.
   },
   {
     id: 'webradio',
@@ -64,6 +69,7 @@ export const DEFAULT_MIXES: AudioMixConfig[] = [
     nodeId: 1,
     objectId: [0x00, 0x01, 0x68], // RADIO VOL block (Obj 360)
     masterParamId: 0,
+    masterMuteParamId: 1, // RADIO VOL Mute (class 257)
   },
 ];
 

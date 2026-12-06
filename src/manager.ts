@@ -21,7 +21,6 @@ import {
   type SystemSoundSnapshot,
 } from './types.js';
 import {
-  BSS_OBJECT_IDS,
   DEFAULT_NODE_ID,
   DEFAULT_OBJECT_ID,
   MSG_SET,
@@ -36,6 +35,19 @@ import {
 } from './protocol/london-di.js';
 import { SoundwebClient } from './soundweb/client.js';
 import { SoundwebSimulator } from './soundweb/simulator.js';
+import { DSP_OBJECTS, DSP_POINTS, findPoint, objectIdBytes } from './dsp/points.js';
+import { DspValueCache } from './dsp/values.js';
+import { DspChangeGate, type DspProposal, type DspWriteMode, type DspPointValue } from './dsp/gate.js';
+
+/** Rate for the read-only DSP subscriptions (non-meter points), in ms. */
+const DSP_SUBSCRIBE_RATE_MS = 100;
+/** Default meter subscription rate, used when PISOUND_DSP_METER_MS is unset or invalid. */
+const DSP_METER_RATE_MS_DEFAULT = 500;
+
+function parsePositiveInt(raw: string | undefined, fallback: number): number {
+  const n = raw === undefined ? NaN : Number(raw);
+  return Number.isInteger(n) && n > 0 ? n : fallback;
+}
 
 export interface SoundManagerOptions {
   mode?: 'production' | 'simulation';
@@ -45,6 +57,8 @@ export interface SoundManagerOptions {
   mixes?: AudioMixConfig[];
   initialPreset?: RoutingPresetKey;
   enableAutoPiLoop?: boolean;
+  /** Overrides PISOUND_DSP_WRITE for the DSP change gate. Default: from the environment (off). */
+  dspWriteMode?: DspWriteMode | undefined;
 }
 
 export class SoundManager extends EventEmitter {
@@ -57,6 +71,8 @@ export class SoundManager extends EventEmitter {
   private soundweb: SoundwebClient | SoundwebSimulator;
   private autoPiTimer: NodeJS.Timeout | null = null;
   private channelHoldTimers = new Map<string, number>();
+  private readonly dspCache = new DspValueCache();
+  private readonly dspGate: DspChangeGate;
 
   constructor(options: SoundManagerOptions = {}) {
     super();
@@ -131,6 +147,14 @@ export class SoundManager extends EventEmitter {
       this.soundweb = new SoundwebSimulator();
     }
 
+    this.dspGate = new DspChangeGate({
+      mode: options.dspWriteMode,
+      send: (packet) => {
+        this.soundweb.send(packet);
+      },
+      getCurrent: (pointId) => this.getDspPointValue(pointId),
+    });
+
     this.setupSoundwebListeners();
 
     if (options.enableAutoPiLoop !== false) {
@@ -182,6 +206,11 @@ export class SoundManager extends EventEmitter {
 
   public getMode(): 'production' | 'simulation' {
     return this.mode;
+  }
+
+  /** Latest raw / percent values seen for DSP catalog points (fed by subscriptions). */
+  public getDspCache(): DspValueCache {
+    return this.dspCache;
   }
 
   public getSoundwebStatus(): SoundwebConnectionStatus {
@@ -325,13 +354,16 @@ export class SoundManager extends EventEmitter {
     if (!master || !config) {
       throw new Error(`Unknown mix: ${mixId}`);
     }
+    if (config.masterMuteParamId === undefined) {
+      // Nothing is sent and local state is left untouched.
+      throw Object.assign(new Error('no_master_mute'), { code: 'no_master_mute' });
+    }
 
     master.isMuted = isMuted;
 
     if (config.objectId) {
       const objId = Buffer.from(config.objectId);
-      const paramId = (config.masterParamId ?? 0) + 1;
-      this.soundweb.send(buildSetMutePacket(paramId, isMuted, config.nodeId, objId));
+      this.soundweb.send(buildSetMutePacket(config.masterMuteParamId, isMuted, config.nodeId, objId));
     }
 
     this.emit('mix_master_change', master);
@@ -621,7 +653,48 @@ export class SoundManager extends EventEmitter {
     this.emit('bulk_change', { group, action: 'unmute' });
   }
 
-  public recallPreset(presetKeyOrId: RoutingPresetKey | number): RoutingPreset {
+  /** The change gate for DSP writes. Every HTTP-initiated DSP write goes through it. */
+  public getDspGate(): DspChangeGate {
+    return this.dspGate;
+  }
+
+  /** Current decoded value of a catalog point from the subscription cache, if known. */
+  private getDspPointValue(pointId: string): DspPointValue | undefined {
+    const point = findPoint(pointId);
+    if (!point) return undefined;
+    const value = this.dspCache.item(point)?.value;
+    return value === null || value === undefined ? undefined : value;
+  }
+
+  /** Proposes a preset recall through the gate (zone pa). Nothing is sent until confirmed. */
+  public proposePreset(presetKeyOrId: RoutingPresetKey | number): DspProposal {
+    const preset = this.resolvePreset(presetKeyOrId);
+    return this.dspGate.propose([
+      {
+        kind: 'preset',
+        presetId: preset.id,
+        label: `Recall preset ${preset.name}`,
+        apply: () => {
+          this.recallPreset(preset.id);
+        },
+      },
+    ]);
+  }
+
+  /** Proposes a full reset through the gate (zone pa). Nothing is sent until confirmed. */
+  public proposeReset(): DspProposal {
+    return this.dspGate.propose([
+      {
+        kind: 'reset',
+        label: 'Reset mixer and channels',
+        apply: () => {
+          this.resetToDefaults();
+        },
+      },
+    ]);
+  }
+
+  private resolvePreset(presetKeyOrId: RoutingPresetKey | number): RoutingPreset {
     let preset: RoutingPreset | undefined;
 
     if (typeof presetKeyOrId === 'number') {
@@ -641,6 +714,14 @@ export class SoundManager extends EventEmitter {
     if (!preset) {
       throw new Error(`Unknown preset: ${presetKeyOrId}`);
     }
+    return preset;
+  }
+
+  /**
+   * Recalls a preset immediately. Not reachable over HTTP: the routes go through the DSP change gate.
+   */
+  public recallPreset(presetKeyOrId: RoutingPresetKey | number): RoutingPreset {
+    const preset = this.resolvePreset(presetKeyOrId);
 
     this.currentPreset = preset;
     const packet = buildRecallPresetPacket(preset.id);
@@ -668,12 +749,15 @@ export class SoundManager extends EventEmitter {
         state.volumePercent = mix.defaultMasterVolume;
         state.isMuted = false;
         // Sync hardware master output if applicable (e.g. RADIO VOL Obj 360)
-        if (mix.id === 'webradio') {
-          const objId = Buffer.from(BSS_OBJECT_IDS.RADIO_VOL);
-          const gainPacket = buildSetGainPercentPacket(0, state.volumePercent, 1, objId);
-          this.soundweb.send(gainPacket);
-          const mutePacket = buildSetMutePacket(1, false, 1, objId);
-          this.soundweb.send(mutePacket);
+        if (mix.id === 'webradio' && mix.objectId) {
+          const objId = Buffer.from(mix.objectId);
+          const nodeId = mix.nodeId ?? DEFAULT_NODE_ID;
+          if (mix.masterParamId !== undefined) {
+            this.soundweb.send(buildSetGainPercentPacket(mix.masterParamId, state.volumePercent, nodeId, objId));
+          }
+          if (mix.masterMuteParamId !== undefined) {
+            this.soundweb.send(buildSetMutePacket(mix.masterMuteParamId, false, nodeId, objId));
+          }
         }
       }
     }
@@ -814,11 +898,17 @@ export class SoundManager extends EventEmitter {
     // When connection is established with live DSP, subscribe to live channel state & mix levels
     this.soundweb.on('connected', () => {
       this.subscribeLiveDspState();
+      this.subscribeDspPoints();
     });
 
     // Two-way synchronization: handle parameter changes arriving from physical DSP (AMX, iPad Mika)
     this.soundweb.on('message', (body: Buffer) => {
       this.handleIncomingLondonDi(body);
+      const point = this.dspCache.applyLondonDiMessage(body);
+      if (point) {
+        const item = this.dspCache.item(point);
+        if (item) this.emit('dsp_value', item);
+      }
     });
 
     if (this.soundweb instanceof SoundwebSimulator) {
@@ -866,10 +956,46 @@ export class SoundManager extends EventEmitter {
       if (!mix.objectId) continue;
       const objId = Buffer.from(mix.objectId);
       const nodeId = mix.nodeId ?? DEFAULT_NODE_ID;
-      const gainParam = mix.masterParamId ?? 0;
-      const muteParam = gainParam + 1;
-      this.soundweb.send(buildSubscribePercentPacket(gainParam, rateMs, nodeId, objId));
-      this.soundweb.send(buildSubscribeStatePacket(muteParam, rateMs, nodeId, objId));
+      if (mix.masterParamId !== undefined) {
+        this.soundweb.send(buildSubscribePercentPacket(mix.masterParamId, rateMs, nodeId, objId));
+      }
+      if (mix.masterMuteParamId !== undefined) {
+        this.soundweb.send(buildSubscribeStatePacket(mix.masterMuteParamId, rateMs, nodeId, objId));
+      }
+    }
+  }
+
+  /**
+   * Read-only subscriptions for every DSP catalog point (raw SUBSCRIBE 0x89 and SUBSCRIBE PERCENT 0x8E).
+   * Meters are subscribed only when PISOUND_DSP_METERS=1, at PISOUND_DSP_METER_MS (default 500 ms),
+   * with raw SUBSCRIBE only. Never sends SET, recall or string packets.
+   */
+  public subscribeDspPoints(): void {
+    // Escape hatch: PISOUND_DSP_READ=0 cuts all DSP read subscriptions (default on).
+    if ((process.env.PISOUND_DSP_READ ?? '1') === '0') return;
+
+    const metersOn = process.env.PISOUND_DSP_METERS === '1';
+    const meterRateMs = parsePositiveInt(process.env.PISOUND_DSP_METER_MS, DSP_METER_RATE_MS_DEFAULT);
+    const seen = new Set<string>();
+
+    for (const point of DSP_POINTS) {
+      const isMeter = point.kind === 'meter';
+      if (isMeter && !metersOn) continue;
+
+      const key = `${point.objectAddress}:${point.paramId}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+
+      const objId = Buffer.from(objectIdBytes(point.objectAddress));
+      if (isMeter) {
+        this.soundweb.send(buildSubscribeStatePacket(point.paramId, meterRateMs, DEFAULT_NODE_ID, objId));
+        continue;
+      }
+      this.soundweb.send(buildSubscribeStatePacket(point.paramId, DSP_SUBSCRIBE_RATE_MS, DEFAULT_NODE_ID, objId));
+      // Router crosspoints (P71, obj 334) are read raw only, to halve the packet count.
+      if (point.objectAddress !== DSP_OBJECTS.routerP71) {
+        this.soundweb.send(buildSubscribePercentPacket(point.paramId, DSP_SUBSCRIBE_RATE_MS, DEFAULT_NODE_ID, objId));
+      }
     }
   }
 
@@ -898,8 +1024,8 @@ export class SoundManager extends EventEmitter {
       for (const [mixId, mix] of this.mixConfigs.entries()) {
         if (!mix.objectId) continue;
         const mixObj = Buffer.from(mix.objectId);
-        const muteParam = (mix.masterParamId ?? 0) + 1;
-        if (mixObj.equals(objId) && muteParam === paramId) {
+        if (mix.masterMuteParamId === undefined) continue;
+        if (mixObj.equals(objId) && mix.masterMuteParamId === paramId) {
           const master = this.mixMasterStates.get(mixId);
           if (master) {
             master.isMuted = isMuted;
@@ -929,8 +1055,8 @@ export class SoundManager extends EventEmitter {
       for (const [mixId, mix] of this.mixConfigs.entries()) {
         if (!mix.objectId) continue;
         const mixObj = Buffer.from(mix.objectId);
-        const gainParam = mix.masterParamId ?? 0;
-        if (mixObj.equals(objId) && gainParam === paramId) {
+        if (mix.masterParamId === undefined) continue;
+        if (mixObj.equals(objId) && mix.masterParamId === paramId) {
           const master = this.mixMasterStates.get(mixId);
           if (master) {
             master.volumePercent = volumePercent;

@@ -164,6 +164,26 @@ export function buildRecallPresetPacket(presetId: number): Buffer {
 }
 
 /**
+ * Builds a generic Set packet (0x88) carrying a signed 32-bit raw value.
+ * Used for gain, frequency and boolean points whose raw encoding is computed by the DSP value codec.
+ */
+export function buildSetRawPacket(
+  paramId: number,
+  rawSigned: number,
+  nodeId: number = DEFAULT_NODE_ID,
+  objectId: Buffer = DEFAULT_OBJECT_ID
+): Buffer {
+  const body = Buffer.alloc(13);
+  body[0] = MSG_SET;
+  body.writeUInt16BE(nodeId, 1);
+  body[3] = VD_AUDIO;
+  objectId.copy(body, 4, 0, 3);
+  body.writeUInt16BE(paramId, 7);
+  body.writeInt32BE(rawSigned, 9);
+  return encodePacket(body);
+}
+
+/**
  * Builds a Set Mute packet for a Soundweb London object.
  * Value: 1 = Muted, 0 = Unmuted.
  */

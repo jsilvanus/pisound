@@ -123,8 +123,51 @@ See full contract in [`CONTRACT.md`](CONTRACT.md).
 - `POST /api/v1/groups/:group/mute-all`: Bulk mute (`handheld`, `madonna`, `wireless`, `all`).
 - `POST /api/v1/presets/:preset`: Recall preset (`normal`, `mixer`, `open`, `mute`, or ID).
 - `GET /api/v1/events`: Server-Sent Events stream for live status updates to browser UIs.
+- `GET /api/v1/openapi.json`: OpenAPI 3.1 document for every route (`docs/openapi.json`).
 
 ---
+
+## 6. DSP read/set (Sakasti, router, outputs, video inputs)
+
+Read views come from the DSP value cache (subscriptions, no sends). Writes are **proposed**, then confirmed through the DSP change gate. Nothing reaches the DSP from a proposal route.
+
+Environment variables:
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `PISOUND_DSP_WRITE` | `off` | `off` refuses every proposal (403 `dsp_write_disabled`). `confirm` enables the proposal and confirmation flow. Any other value counts as `off`. |
+| `PISOUND_DSP_READ` | `1` | `0` disables the read-only subscriptions. |
+| `PISOUND_DSP_METERS` | off | `1` subscribes to the meter points. |
+| `PISOUND_DSP_METER_MS` | `500` | Meter subscription rate in milliseconds. |
+
+Zones (every DSP point and router output has one):
+- `pa`: anything that can reach the PA. Main L/R (P72), SUB, Kanttori outputs, mixer mains, output cards D1-D3 and E1-E4 mutes, delays, presets and reset.
+- `sakasti`: Sakasti/Seimi output (P73 gain, mute, HPF, EQ) and output card D4. DSP out 4 is shared with toimituskappeli.
+- `stream`: router outputs 13 and 14 (StreamL/R).
+- `radio`: Radio volume (router out 12).
+- `input`: Kanttori input and VideoMix L/R (input card C channels 3 and 4).
+- `meter`: meter points (read only).
+
+Routes:
+- Read: `GET /api/v1/dsp/points`, `values`, `router`, `outputs`, `sakasti`, `inputs/video`.
+- Propose: `POST /api/v1/dsp/changes` (point list), `POST /api/v1/dsp/sakasti`, `POST /api/v1/dsp/router/:in/:out`, `POST /api/v1/dsp/inputs/video`. Presets and reset (`POST /api/v1/presets/:preset`, `POST /api/v1/reset`) are proposed the same way (zone `pa`).
+- Confirm and audit: `POST /api/v1/dsp/changes/:id/confirm`, `GET /api/v1/dsp/changes`.
+- CLI: `pisound dsp points|values|router|outputs|sakasti|video`, `pisound dsp set`, `router-set`, `sakasti-set`, `video-set`, `confirm`, `changes`.
+
+Confirmation flow:
+1. Propose. The response (202) holds `changeId`, `restatement` (the exact text of the change), `restatementHash` and `requiredConfirmations`. Nothing is sent.
+2. Confirm. `POST /api/v1/dsp/changes/:id/confirm` with `{"step": n}` and, on the final step, `"restatementHash"` (the hash from the proposal).
+   - Zone `pa` needs **two** confirmations. Step 1 is `{"step": 1}` and returns the restatement. Step 2 must be `{"step": 2, "restatementHash": "<hash>"}`.
+   - Other zones need **one** confirmation: `{"step": 1, "restatementHash": "<hash>"}`.
+3. Packets are built and sent only when the final step succeeds. A proposal expires after 5 minutes (410 `expired`).
+
+Rules:
+- Live writes to the DSP (192.168.1.30) need Juha's explicit confirmation. Tests use the simulator or a mock socket only.
+- Anything in zone `pa` (PA changes, presets, reset) needs double confirmation with the restatement hash.
+- Sali mix: the `sali` mix is labelled "Puhemikit (Mic Mixer, ei Sali-pääsumma)". Its master is the Mic Mixer main fader (Obj 260 param 20000/20001), not the final PA sum (P72, read only) and not Saarnatuoli. See CONTRACT.md section 4.
+- OpenAPI: `GET /api/v1/openapi.json` (source `docs/openapi.json`). Point table: `docs/dsp-points.md`, regenerate with `pnpm docs:points`.
+
+> **Known gap:** the older mic and mix endpoints (`/api/v1/mics/*` state, toggle, solo, volume, profile, `/api/v1/groups/*` mute-all and unmute-all, `/api/v1/mixes/*` master and channel, and the AGC `agc-pi` loop) still write to the DSP directly. They are **not** behind `PISOUND_DSP_WRITE`. Moving them through the gate is future work.
 
 ## Pi Ecosystem Integration & Status Updates
 

@@ -1,5 +1,26 @@
-import fastify, { type FastifyInstance } from 'fastify';
+import { readFileSync } from 'node:fs';
+import { dirname, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import fastify, { type FastifyInstance, type FastifyReply } from 'fastify';
 import { SoundManager } from './manager.js';
+import { DspGateError, type ChangeItem, type DspGateErrorCode } from './dsp/gate.js';
+import type { DspZone } from './dsp/points.js';
+import {
+  DspSetError,
+  pointChangesFromBody,
+  routerChangesFromBody,
+  sakastiChangesFromBody,
+  videoChangesFromBody,
+} from './dsp/set-api.js';
+import {
+  DSP_ZONES,
+  buildOutputsView,
+  buildPointsView,
+  buildRouterView,
+  buildSakastiView,
+  buildValuesView,
+  buildVideoInputsView,
+} from './dsp/views.js';
 import { TelemetrySender } from './telemetry/sender.js';
 import {
   INPUT_PROFILES,
@@ -10,6 +31,28 @@ import {
   type RoutingPresetKey,
 } from './types.js';
 
+/** One registered HTTP route, as the server exposes it (HEAD twins are left out). */
+export interface RegisteredRoute {
+  method: string;
+  /** Fastify route pattern, e.g. /api/v1/mics/:id/state. */
+  path: string;
+}
+
+/**
+ * Served as-is at GET /api/v1/openapi.json. Resolved from this file's location, so it works from
+ * src/ (tsx) and dist/ (after build): both sit one level below the package root.
+ */
+const OPENAPI_PATH = resolve(dirname(fileURLToPath(import.meta.url)), '..', 'docs', 'openapi.json');
+
+function loadOpenApiText(): string | undefined {
+  try {
+    return readFileSync(OPENAPI_PATH, 'utf8');
+  } catch (err: unknown) {
+    console.warn(`[PISOUND] docs/openapi.json not readable at ${OPENAPI_PATH}: ${String(err)}`);
+    return undefined;
+  }
+}
+
 export interface ServerOptions {
   port?: number | undefined;
   host?: string | undefined;
@@ -19,14 +62,52 @@ export interface ServerOptions {
   telemetryPort?: number | undefined;
 }
 
+/** HTTP status for each DSP change gate error code. */
+const GATE_HTTP_STATUS: Record<DspGateErrorCode, number> = {
+  dsp_write_disabled: 403,
+  unknown_point: 404,
+  unknown_change: 404,
+  not_writable: 403,
+  unsupported_kind: 400,
+  bad_value: 400,
+  out_of_range: 400,
+  no_items: 400,
+  expired: 410,
+  wrong_step: 409,
+  hash_mismatch: 409,
+  already_applied: 409,
+  send_failed: 500,
+};
+
+function replyGateError(reply: FastifyReply, err: unknown) {
+  if (err instanceof DspGateError) {
+    return reply.status(GATE_HTTP_STATUS[err.code]).send({ error: err.code, message: err.message });
+  }
+  if (err instanceof DspSetError) {
+    return reply.status(400).send({ error: err.code, message: err.message });
+  }
+  const message = err instanceof Error ? err.message : String(err);
+  return reply.status(400).send({ error: message });
+}
+
 export function createServer(options: ServerOptions = {}): {
   app: FastifyInstance;
   manager: SoundManager;
   telemetrySender?: TelemetrySender | undefined;
+  /** Every route registered on the app, in registration order. Used by the OpenAPI drift test. */
+  routes: readonly RegisteredRoute[];
   start: () => Promise<string>;
   stop: () => Promise<void>;
 } {
   const app = fastify({ logger: false });
+  const routes: RegisteredRoute[] = [];
+  app.addHook('onRoute', (opts) => {
+    const methods = Array.isArray(opts.method) ? opts.method : [opts.method];
+    for (const method of methods) {
+      if (method !== 'HEAD') routes.push({ method, path: opts.url });
+    }
+  });
+  const openApiText = loadOpenApiText();
   const manager = options.manager ?? new SoundManager();
   const port = options.port ?? parseInt(process.env.PISOUND_PORT || '3105', 10);
   const host = options.host ?? (process.env.PISOUND_HOST || '0.0.0.0');
@@ -75,6 +156,14 @@ export function createServer(options: ServerOptions = {}): {
       },
       timestamp: new Date().toISOString(),
     };
+  });
+
+  // 1a. OpenAPI 3.1 document for every route in this file (docs/openapi.json).
+  app.get('/api/v1/openapi.json', async (_req, reply) => {
+    if (openApiText === undefined) {
+      return reply.status(503).send({ error: 'openapi_unavailable', message: 'docs/openapi.json is missing' });
+    }
+    return reply.type('application/json; charset=utf-8').send(openApiText);
   });
 
   // 1b. Active Probe endpoint (POST or GET /api/v1/probe)
@@ -252,26 +341,111 @@ export function createServer(options: ServerOptions = {}): {
     return { ok: true, group: req.params.group, action: 'unmuted_all' };
   });
 
-  // 16. Recall preset
+  // 16. Propose a preset recall (zone pa). Applied only after confirmation through the DSP gate.
   app.post<{ Params: { preset: string } }>('/api/v1/presets/:preset', async (req, reply) => {
     const pStr = req.params.preset;
     const asNum = parseInt(pStr, 10);
     try {
-      const preset = isNaN(asNum)
-        ? manager.recallPreset(pStr as RoutingPresetKey)
-        : manager.recallPreset(asNum);
-      return { ok: true, preset };
+      const proposal = isNaN(asNum)
+        ? manager.proposePreset(pStr as RoutingPresetKey)
+        : manager.proposePreset(asNum);
+      return reply.status(202).send({ ok: true, status: 'pending', proposal });
     } catch (err: unknown) {
-      const message = err instanceof Error ? err.message : String(err);
-      return reply.status(400).send({ error: message });
+      return replyGateError(reply, err);
     }
   });
 
-  // 17. Reset all mixer parameters and channels to church defaults
-  app.post('/api/v1/reset', async () => {
-    const snapshot = manager.resetToDefaults();
-    return { ok: true, snapshot };
+  // 17. Propose a reset of mixer and channels to church defaults (zone pa). Applied only after confirmation.
+  app.post('/api/v1/reset', async (_req, reply) => {
+    try {
+      const proposal = manager.proposeReset();
+      return reply.status(202).send({ ok: true, status: 'pending', proposal });
+    } catch (err: unknown) {
+      return replyGateError(reply, err);
+    }
   });
+
+  // 17b. DSP change gate: confirm a pending change (step 1, then step 2 for pa zones).
+  app.post<{ Params: { id: string }; Body: { step?: unknown; restatementHash?: unknown } }>(
+    '/api/v1/dsp/changes/:id/confirm',
+    async (req, reply) => {
+      const step = req.body?.step;
+      if (step !== 1 && step !== 2) {
+        return reply.status(400).send({ error: 'bad_step', message: "Field 'step' must be 1 or 2" });
+      }
+      const hash = req.body?.restatementHash;
+      if (hash !== undefined && typeof hash !== 'string') {
+        return reply.status(400).send({ error: 'bad_hash', message: "Field 'restatementHash' must be a string" });
+      }
+      try {
+        const proposal = manager
+          .getDspGate()
+          .confirm(req.params.id, { step, restatementHash: typeof hash === 'string' ? hash : undefined });
+        return { ok: true, proposal };
+      } catch (err: unknown) {
+        return replyGateError(reply, err);
+      }
+    }
+  );
+
+  // 17b2. DSP set API. Every route below only PROPOSES a change (202). Nothing is sent from here:
+  // packets go out only from the gate's final confirmation (POST /api/v1/dsp/changes/:id/confirm).
+  const proposeDsp = (reply: FastifyReply, build: () => ChangeItem[]) => {
+    try {
+      const proposal = manager.getDspGate().propose(build());
+      return reply.status(202).send({ ok: true, status: 'pending', proposal });
+    } catch (err: unknown) {
+      return replyGateError(reply, err);
+    }
+  };
+
+  app.post('/api/v1/dsp/changes', async (req, reply) =>
+    proposeDsp(reply, () => pointChangesFromBody(req.body))
+  );
+
+  app.post('/api/v1/dsp/sakasti', async (req, reply) =>
+    proposeDsp(reply, () => sakastiChangesFromBody(req.body))
+  );
+
+  app.post<{ Params: { in: string; out: string } }>('/api/v1/dsp/router/:in/:out', async (req, reply) =>
+    proposeDsp(reply, () => routerChangesFromBody(req.params.in, req.params.out, req.body))
+  );
+
+  app.post('/api/v1/dsp/inputs/video', async (req, reply) =>
+    proposeDsp(reply, () => videoChangesFromBody(req.body))
+  );
+
+  // 17c. DSP change gate: proposals (newest first) and audit log.
+  app.get('/api/v1/dsp/changes', async () => {
+    const gate = manager.getDspGate();
+    return { mode: gate.getMode(), changes: gate.list(), audit: gate.audit() };
+  });
+
+  // 17d. DSP read API. GET only: these read the value cache and the catalog and never send to the DSP.
+  app.get<{ Querystring: { zone?: string; writable?: string } }>('/api/v1/dsp/points', async (req, reply) => {
+    const { zone, writable } = req.query;
+    if (zone !== undefined && !(DSP_ZONES as readonly string[]).includes(zone)) {
+      return reply.status(400).send({ error: 'bad_zone', message: `zone must be one of ${DSP_ZONES.join(', ')}` });
+    }
+    if (writable !== undefined && writable !== 'true' && writable !== 'false') {
+      return reply.status(400).send({ error: 'bad_writable', message: "writable must be 'true' or 'false'" });
+    }
+    const points = buildPointsView({
+      zone: zone as DspZone | undefined,
+      writable: writable === undefined ? undefined : writable === 'true',
+    });
+    return { points };
+  });
+
+  app.get('/api/v1/dsp/values', async () => buildValuesView(manager.getDspCache()));
+
+  app.get('/api/v1/dsp/router', async () => buildRouterView(manager.getDspCache()));
+
+  app.get('/api/v1/dsp/outputs', async () => buildOutputsView(manager.getDspCache()));
+
+  app.get('/api/v1/dsp/sakasti', async () => buildSakastiView(manager.getDspCache()));
+
+  app.get('/api/v1/dsp/inputs/video', async () => buildVideoInputsView(manager.getDspCache()));
 
   // 18. Multi-mix management: List all configured mixes and master levels
   app.get('/api/v1/mixes', async () => {
@@ -319,6 +493,9 @@ export function createServer(options: ServerOptions = {}): {
         const state = manager.setMixMasterMute(req.params.mixId, req.body.muted);
         return { ok: true, mixId: req.params.mixId, master: state };
       } catch (err: unknown) {
+        if ((err as { code?: string })?.code === 'no_master_mute') {
+          return reply.status(409).send({ error: 'no_master_mute' });
+        }
         const message = err instanceof Error ? err.message : String(err);
         return reply.status(400).send({ error: message });
       }
@@ -384,11 +561,16 @@ export function createServer(options: ServerOptions = {}): {
       reply.raw.write(`event: mix_channel_change\ndata: ${JSON.stringify(change)}\n\n`);
     };
 
+    const onDspValue = (value: unknown) => {
+      reply.raw.write(`event: dsp_value\ndata: ${JSON.stringify(value)}\n\n`);
+    };
+
     manager.on('mic_change', onMicChange);
     manager.on('preset_change', onPresetChange);
     manager.on('bulk_change', onBulkChange);
     manager.on('mix_master_change', onMixMasterChange);
     manager.on('mix_channel_change', onMixChannelChange);
+    manager.on('dsp_value', onDspValue);
 
     req.raw.on('close', () => {
       manager.off('mic_change', onMicChange);
@@ -396,6 +578,7 @@ export function createServer(options: ServerOptions = {}): {
       manager.off('bulk_change', onBulkChange);
       manager.off('mix_master_change', onMixMasterChange);
       manager.off('mix_channel_change', onMixChannelChange);
+      manager.off('dsp_value', onDspValue);
     });
   });
 
@@ -403,6 +586,7 @@ export function createServer(options: ServerOptions = {}): {
     app,
     manager,
     telemetrySender,
+    routes,
     start: async () => {
       telemetrySender?.start();
       await app.listen({ port, host });

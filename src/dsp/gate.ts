@@ -1,0 +1,446 @@
+/**
+ * Confirmation gate for every DSP write that this service makes on behalf of an HTTP caller.
+ *
+ * Flow: propose(items) → confirm(changeId, step 1) → [confirm(changeId, step 2) for PA zones]
+ * → packets are built and sent, in order, only after the final confirmation.
+ *
+ * Mode comes from PISOUND_DSP_WRITE. Anything other than exactly 'confirm' is 'off', and 'off'
+ * refuses every proposal, so nothing reaches the DSP. Pure logic: no I/O except the injected `send`.
+ */
+
+import { createHash, randomUUID } from 'node:crypto';
+import {
+  DEFAULT_NODE_ID,
+  buildRecallPresetPacket,
+  buildSetRawPacket,
+} from '../protocol/london-di.js';
+import { findPoint, objectIdBytes, type DspPoint, type DspZone } from './points.js';
+import { GAIN_MAX_DB, GAIN_MIN_DB, dbToGainRaw, hzToFreqRaw } from './values.js';
+
+export type DspWriteMode = 'off' | 'confirm';
+export type DspPointValue = number | boolean;
+
+/** Boost/cut limit in dB for EQ band points (chosen here; not stated in the design notes). */
+export const BOOSTCUT_LIMIT_DB = 15;
+export const FREQ_MIN_HZ = 20;
+export const FREQ_MAX_HZ = 20000;
+export const DEFAULT_TTL_MS = 300_000;
+const MAX_AUDIT_ENTRIES = 200;
+const MAX_PROPOSALS = 200;
+const PA_PREFIX = 'SALI/PA CHANGE — ';
+
+export type DspGateErrorCode =
+  | 'dsp_write_disabled'
+  | 'unknown_point'
+  | 'not_writable'
+  | 'unsupported_kind'
+  | 'bad_value'
+  | 'out_of_range'
+  | 'no_items'
+  | 'unknown_change'
+  | 'expired'
+  | 'wrong_step'
+  | 'hash_mismatch'
+  | 'already_applied'
+  | 'send_failed';
+
+export class DspGateError extends Error {
+  public readonly code: DspGateErrorCode;
+
+  constructor(code: DspGateErrorCode, message: string) {
+    super(message);
+    this.name = 'DspGateError';
+    this.code = code;
+  }
+}
+
+export type ChangeItem =
+  | { kind: 'point'; pointId: string; value: DspPointValue }
+  | { kind: 'preset'; presetId: number; label: string; apply?: () => void }
+  | { kind: 'reset'; label: string; apply: () => void };
+
+export type ProposalStatus = 'pending' | 'applied' | 'expired' | 'failed';
+
+export interface ProposalItemView {
+  kind: 'point' | 'preset' | 'reset';
+  label: string;
+  zone: DspZone;
+  pointId?: string | undefined;
+  presetId?: number | undefined;
+  value?: DspPointValue | undefined;
+}
+
+export interface DspProposal {
+  changeId: string;
+  createdAt: string;
+  expiresAt: string;
+  status: ProposalStatus;
+  items: ProposalItemView[];
+  zones: DspZone[];
+  requiresDoubleConfirmation: boolean;
+  requiredConfirmations: 1 | 2;
+  confirmationsDone: number;
+  restatement: string;
+  restatementHash: string;
+  nextStep?: string | undefined;
+  appliedAt?: string | undefined;
+}
+
+export interface DspAuditEntry {
+  at: string;
+  changeId?: string | undefined;
+  action: 'propose' | 'confirm' | 'apply' | 'reject';
+  detail: string;
+}
+
+export interface DspChangeGateOptions {
+  /** Overrides PISOUND_DSP_WRITE. Anything other than 'confirm' is treated as 'off'. */
+  mode?: DspWriteMode | undefined;
+  send: (packet: Buffer) => void;
+  now?: (() => number) | undefined;
+  ttlMs?: number | undefined;
+  /** Current decoded value of a point, used only for the restatement. */
+  getCurrent?: ((pointId: string) => DspPointValue | undefined) | undefined;
+}
+
+export interface ConfirmInput {
+  step: number;
+  restatementHash?: string | undefined;
+}
+
+interface ChangeRecord {
+  proposal: DspProposal;
+  items: ChangeItem[];
+  expiresAtMs: number;
+}
+
+function formatNumber(value: number): string {
+  return String(Number(value.toFixed(2)));
+}
+
+function formatValue(point: DspPoint | undefined, value: DspPointValue): string {
+  if (typeof value === 'number') {
+    if (point?.kind === 'frequency') return `${formatNumber(value)} Hz`;
+    return `${formatNumber(value)} dB`;
+  }
+  if (point?.kind === 'mute') return value ? 'muted' : 'unmuted';
+  return value ? 'on' : 'off';
+}
+
+function requireNumber(value: unknown): number {
+  if (typeof value !== 'number' || !Number.isFinite(value)) {
+    throw new DspGateError('bad_value', `expected a finite number, got ${JSON.stringify(value)}`);
+  }
+  return value;
+}
+
+function requireBoolean(value: unknown): boolean {
+  if (typeof value !== 'boolean') {
+    throw new DspGateError('bad_value', `expected a boolean, got ${JSON.stringify(value)}`);
+  }
+  return value;
+}
+
+/** Checks a point write request against the catalog and its kind. Returns the validated value. */
+function validatePointItem(pointId: string, value: unknown): { point: DspPoint; value: DspPointValue } {
+  const point = findPoint(pointId);
+  if (!point) {
+    throw new DspGateError('unknown_point', `unknown DSP point: ${pointId}`);
+  }
+  if (!point.writable) {
+    throw new DspGateError('not_writable', `DSP point is read only: ${pointId}`);
+  }
+  switch (point.kind) {
+    case 'gain': {
+      const v = requireNumber(value);
+      if (v < GAIN_MIN_DB || v > GAIN_MAX_DB) {
+        throw new DspGateError('out_of_range', `${pointId}: gain must be between ${GAIN_MIN_DB} and ${GAIN_MAX_DB} dB`);
+      }
+      return { point, value: v };
+    }
+    case 'boostcut': {
+      const v = requireNumber(value);
+      if (Math.abs(v) > BOOSTCUT_LIMIT_DB) {
+        throw new DspGateError('out_of_range', `${pointId}: boost/cut must be within ±${BOOSTCUT_LIMIT_DB} dB`);
+      }
+      return { point, value: v };
+    }
+    case 'frequency': {
+      const v = requireNumber(value);
+      if (v < FREQ_MIN_HZ || v > FREQ_MAX_HZ) {
+        throw new DspGateError('out_of_range', `${pointId}: frequency must be between ${FREQ_MIN_HZ} and ${FREQ_MAX_HZ} Hz`);
+      }
+      return { point, value: v };
+    }
+    case 'mute':
+    case 'onoff':
+    case 'bypass':
+    case 'polarity':
+      return { point, value: requireBoolean(value) };
+    default:
+      throw new DspGateError('unsupported_kind', `no write support for ${point.kind} points: ${pointId}`);
+  }
+}
+
+/** Builds the SET (0x88) packet for a validated point write. */
+function buildPointPacket(point: DspPoint, value: DspPointValue): Buffer {
+  const objectId = Buffer.from(objectIdBytes(point.objectAddress));
+  let raw: number;
+  switch (point.kind) {
+    case 'gain':
+      raw = dbToGainRaw(value as number);
+      break;
+    case 'frequency':
+      raw = hzToFreqRaw(value as number);
+      break;
+    case 'boostcut':
+      // UNVERIFIED: dB * 10000 is assumed for boost/cut. Confirm against a live read before enabling writes.
+      raw = Math.round((value as number) * 10000);
+      break;
+    default:
+      // mute / bypass / polarity / onoff: true = 1.
+      raw = value ? 1 : 0;
+      break;
+  }
+  return buildSetRawPacket(point.paramId, raw, DEFAULT_NODE_ID, objectId);
+}
+
+export class DspChangeGate {
+  private mode: DspWriteMode;
+  private readonly send: (packet: Buffer) => void;
+  private readonly now: () => number;
+  private readonly ttlMs: number;
+  private readonly getCurrent: ((pointId: string) => DspPointValue | undefined) | undefined;
+  private readonly records = new Map<string, ChangeRecord>();
+  private readonly auditLog: DspAuditEntry[] = [];
+
+  constructor(options: DspChangeGateOptions) {
+    const envMode = process.env.PISOUND_DSP_WRITE;
+    const requested = options.mode ?? envMode;
+    this.mode = requested === 'confirm' ? 'confirm' : 'off';
+    this.send = options.send;
+    this.now = options.now ?? (() => Date.now());
+    this.ttlMs = options.ttlMs ?? DEFAULT_TTL_MS;
+    this.getCurrent = options.getCurrent;
+  }
+
+  public getMode(): DspWriteMode {
+    return this.mode;
+  }
+
+  /** In-process switch, used by tests and by the service owner. Not exposed over HTTP. */
+  public setMode(mode: DspWriteMode): void {
+    this.mode = mode === 'confirm' ? 'confirm' : 'off';
+  }
+
+  /** Validates the changes and records a pending proposal. Nothing is sent. */
+  public propose(items: ChangeItem[]): DspProposal {
+    if (this.mode !== 'confirm') {
+      throw this.refuse('dsp_write_disabled', undefined, 'proposal refused: PISOUND_DSP_WRITE is off');
+    }
+    if (items.length === 0) {
+      throw this.refuse('no_items', undefined, 'proposal refused: no changes given');
+    }
+
+    const described: Array<{ view: ProposalItemView; line: string }> = [];
+    try {
+      for (const item of items) {
+        described.push(this.describe(item));
+      }
+    } catch (err: unknown) {
+      if (err instanceof DspGateError) {
+        this.auditAdd({ action: 'reject', detail: `${err.code}: ${err.message}` });
+      }
+      throw err;
+    }
+
+    const zones = [...new Set(described.map((d) => d.view.zone))];
+    const requiresDoubleConfirmation = zones.includes('pa');
+    const requiredConfirmations: 1 | 2 = requiresDoubleConfirmation ? 2 : 1;
+    const restatement = described.map((d) => d.line).join('\n');
+    const restatementHash = createHash('sha256').update(restatement, 'utf8').digest('hex').slice(0, 16);
+
+    const createdMs = this.now();
+    const changeId = randomUUID();
+    const proposal: DspProposal = {
+      changeId,
+      createdAt: new Date(createdMs).toISOString(),
+      expiresAt: new Date(createdMs + this.ttlMs).toISOString(),
+      status: 'pending',
+      items: described.map((d) => d.view),
+      zones,
+      requiresDoubleConfirmation,
+      requiredConfirmations,
+      confirmationsDone: 0,
+      restatement,
+      restatementHash,
+    };
+
+    this.records.set(changeId, { proposal, items: [...items], expiresAtMs: createdMs + this.ttlMs });
+    this.trimProposals();
+    this.auditAdd({ changeId, action: 'propose', detail: `${items.length} item(s), zones ${zones.join(',')}, ${requiredConfirmations} confirmation(s)` });
+    return this.view(changeId);
+  }
+
+  /**
+   * Records one confirmation. Packets are sent only when the final step succeeds.
+   * Non-final steps record progress and return the proposal with `nextStep`.
+   */
+  public confirm(changeId: string, input: ConfirmInput): DspProposal {
+    const record = this.records.get(changeId);
+    if (!record) {
+      throw this.refuse('unknown_change', changeId, 'no such change');
+    }
+    const proposal = record.proposal;
+
+    if (proposal.status === 'applied') {
+      throw this.refuse('already_applied', changeId, 'change already applied');
+    }
+    if (proposal.status === 'failed') {
+      throw this.refuse('send_failed', changeId, 'change failed during send; propose again');
+    }
+    if (proposal.status === 'expired' || this.now() >= record.expiresAtMs) {
+      proposal.status = 'expired';
+      throw this.refuse('expired', changeId, 'change expired');
+    }
+    if (this.mode !== 'confirm') {
+      throw this.refuse('dsp_write_disabled', changeId, 'confirmation refused: PISOUND_DSP_WRITE is off');
+    }
+
+    const step = input.step;
+    if (!Number.isInteger(step) || step !== proposal.confirmationsDone + 1 || step > proposal.requiredConfirmations) {
+      throw this.refuse('wrong_step', changeId, `expected step ${proposal.confirmationsDone + 1}, got ${String(step)}`);
+    }
+
+    const isFinal = step === proposal.requiredConfirmations;
+    if (isFinal && input.restatementHash !== proposal.restatementHash) {
+      throw this.refuse('hash_mismatch', changeId, 'final step must carry the restatement hash');
+    }
+    if (input.restatementHash !== undefined && input.restatementHash !== proposal.restatementHash) {
+      throw this.refuse('hash_mismatch', changeId, 'restatement hash does not match');
+    }
+
+    if (!isFinal) {
+      proposal.confirmationsDone = step;
+      proposal.nextStep = `Restate and confirm: ${proposal.restatement}`;
+      this.auditAdd({ changeId, action: 'confirm', detail: `step ${step} recorded, awaiting final confirmation` });
+      return this.view(changeId);
+    }
+
+    // Final step: build every packet first, then send in order.
+    const actions = this.buildActions(record.items);
+    proposal.confirmationsDone = step;
+    this.auditAdd({ changeId, action: 'confirm', detail: `final step ${step} recorded` });
+    try {
+      for (const act of actions) {
+        act();
+      }
+    } catch (err: unknown) {
+      proposal.status = 'failed';
+      const message = err instanceof Error ? err.message : String(err);
+      this.auditAdd({ changeId, action: 'apply', detail: `send failed: ${message}` });
+      throw new DspGateError('send_failed', `send failed: ${message}`);
+    }
+    proposal.status = 'applied';
+    proposal.appliedAt = new Date(this.now()).toISOString();
+    proposal.nextStep = undefined;
+    this.auditAdd({ changeId, action: 'apply', detail: `${actions.length} action(s) sent` });
+    return this.view(changeId);
+  }
+
+  /** Proposals, newest first. */
+  public list(): DspProposal[] {
+    return [...this.records.keys()].reverse().map((id) => this.view(id));
+  }
+
+  /** Audit ring buffer, oldest first, at most 200 entries. */
+  public audit(): DspAuditEntry[] {
+    return this.auditLog.map((e) => ({ ...e }));
+  }
+
+  private describe(item: ChangeItem): { view: ProposalItemView; line: string } {
+    if (item.kind === 'point') {
+      const { point, value } = validatePointItem(item.pointId, item.value);
+      const current = this.getCurrent?.(point.id);
+      const currentText = current === undefined ? 'unknown' : formatValue(point, current);
+      const prefix = point.zone === 'pa' ? PA_PREFIX : '';
+      return {
+        view: { kind: 'point', label: point.label, zone: point.zone, pointId: point.id, value },
+        line: `${prefix}${point.label}: ${currentText} → ${formatValue(point, value)}`,
+      };
+    }
+    if (item.kind === 'preset') {
+      return {
+        view: { kind: 'preset', label: item.label, zone: 'pa', presetId: item.presetId },
+        line: `${PA_PREFIX}${item.label}: unknown → preset #${item.presetId}`,
+      };
+    }
+    if (item.kind === 'reset') {
+      return {
+        view: { kind: 'reset', label: item.label, zone: 'pa' },
+        line: `${PA_PREFIX}${item.label}: unknown → church defaults`,
+      };
+    }
+    throw new DspGateError('unsupported_kind', 'unknown change item kind');
+  }
+
+  private buildActions(items: ChangeItem[]): Array<() => void> {
+    const actions: Array<() => void> = [];
+    for (const item of items) {
+      if (item.kind === 'point') {
+        const { point, value } = validatePointItem(item.pointId, item.value);
+        const packet = buildPointPacket(point, value);
+        actions.push(() => this.send(packet));
+      } else if (item.kind === 'preset') {
+        if (item.apply) {
+          const apply = item.apply;
+          actions.push(() => apply());
+        } else {
+          const packet = buildRecallPresetPacket(item.presetId);
+          actions.push(() => this.send(packet));
+        }
+      } else {
+        const apply = item.apply;
+        actions.push(() => apply());
+      }
+    }
+    return actions;
+  }
+
+  private view(changeId: string): DspProposal {
+    const rec = this.records.get(changeId);
+    if (!rec) throw new DspGateError('unknown_change', 'no such change');
+    const p = rec.proposal;
+    return {
+      ...p,
+      items: p.items.map((i) => ({ ...i })),
+      zones: [...p.zones],
+    };
+  }
+
+  private trimProposals(): void {
+    while (this.records.size > MAX_PROPOSALS) {
+      const oldest = this.records.keys().next().value;
+      if (oldest === undefined) break;
+      this.records.delete(oldest);
+    }
+  }
+
+  private auditAdd(entry: { changeId?: string; action: DspAuditEntry['action']; detail: string }): void {
+    this.auditLog.push({
+      at: new Date(this.now()).toISOString(),
+      action: entry.action,
+      detail: entry.detail,
+      ...(entry.changeId !== undefined ? { changeId: entry.changeId } : {}),
+    });
+    while (this.auditLog.length > MAX_AUDIT_ENTRIES) {
+      this.auditLog.shift();
+    }
+  }
+
+  /** Records a refusal in the audit log and returns the error to throw. */
+  private refuse(code: DspGateErrorCode, changeId: string | undefined, message: string): DspGateError {
+    this.auditAdd({ ...(changeId !== undefined ? { changeId } : {}), action: 'reject', detail: `${code}: ${message}` });
+    return new DspGateError(code, message);
+  }
+}
