@@ -561,10 +561,6 @@ export function createServer(options: ServerOptions = {}): {
       reply.raw.write(`event: mix_channel_change\ndata: ${JSON.stringify(change)}\n\n`);
     };
 
-    manager.on('mic_change', onMicChange);
-    manager.on('preset_change', onPresetChange);
-    manager.on('bulk_change', onBulkChange);
-    manager.on('mix_master_change', onMixMasterChange);
     const onDspValue = (value: unknown) => {
       reply.raw.write(`event: dsp_value\ndata: ${JSON.stringify(value)}\n\n`);
     };
