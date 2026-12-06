@@ -152,3 +152,32 @@ with Audio Architect, flip `verified` flags. Any live write needs Juha in the th
 - B6 done: HTTP and CLI read API, commit fd1cdd3.
 - B7 done: HTTP and CLI set API through the gate, commit fe0ca28.
 - B8 done: OpenAPI for all routes (`docs/openapi.json`, served at `/api/v1/openapi.json`), `docs/dsp-points.md`, README and CONTRACT DSP sections; this commit.
+
+## Follow-up (Juha 2026-12-06): gate the older writes, separate AGC gate
+
+Juha: "Gate. Separate gate for agc, so it can bypass write gate if agc is on and set to bypass
+general write gate."
+
+**G1 — Older mic/mix HTTP writes through the gate.** Every HTTP route that today makes
+`SoundManager` call `soundweb.send` (mics state/toggle/solo/volume/profile, groups mute-all /
+unmute-all, mixes master volume/mute, mixes channel send/toggle, and any other found by grep)
+goes through `DspChangeGate`:
+- `PISOUND_DSP_WRITE=off` (default): 403 `dsp_write_disabled`, no state change, nothing sent.
+- `confirm`: 202 proposal; the existing manager method runs as the gate's `apply` callback on the
+  final confirmation (state change + packets only then). Zone: anything feeding the speech/WL
+  mixers, P71 Main/SUB, or `sali` = `pa` (2 confirmations). Striimi-only and webradio-only
+  changes = `stream` / `radio` (1 confirmation).
+- Restatement names the channel/mix and old → new value.
+- Read routes and pure local config (meter POST, EQ/AGC config that sends nothing) stay direct.
+- Manager methods stay callable directly from code; only HTTP goes through the gate.
+
+**G2 — Separate AGC gate.** The agc-pi loop never goes through the proposal flow (it runs every
+100 ms). Instead it has its own gate:
+- `PISOUND_AGC_WRITE = off | bypass` (default `off`). `off`: the loop still computes the target
+  level and updates state (`agcDryRun: true` in state/events) but sends nothing. `bypass`: when a
+  channel's AGC mode is `agc-pi` (AGC on), its fader packets are sent directly, bypassing the
+  general write gate. Nothing else bypasses.
+- Runtime: `GET /api/v1/agc/gate` → {mode, source}; `PUT /api/v1/agc/gate {mode}` → turning
+  bypass ON is itself a gate proposal (zone `pa`, 2 confirmations); turning it OFF is immediate
+  (safe direction). With the general gate `off`, enabling bypass is only possible via env.
+- Setting a channel's AGC mode to `agc-pi` over HTTP while bypass is on is a `pa` proposal too.
