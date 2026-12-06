@@ -1,6 +1,16 @@
 import fastify, { type FastifyInstance, type FastifyReply } from 'fastify';
 import { SoundManager } from './manager.js';
 import { DspGateError, type DspGateErrorCode } from './dsp/gate.js';
+import type { DspZone } from './dsp/points.js';
+import {
+  DSP_ZONES,
+  buildOutputsView,
+  buildPointsView,
+  buildRouterView,
+  buildSakastiView,
+  buildValuesView,
+  buildVideoInputsView,
+} from './dsp/views.js';
 import { TelemetrySender } from './telemetry/sender.js';
 import {
   INPUT_PROFILES,
@@ -330,6 +340,32 @@ export function createServer(options: ServerOptions = {}): {
     const gate = manager.getDspGate();
     return { mode: gate.getMode(), changes: gate.list(), audit: gate.audit() };
   });
+
+  // 17d. DSP read API. GET only: these read the value cache and the catalog and never send to the DSP.
+  app.get<{ Querystring: { zone?: string; writable?: string } }>('/api/v1/dsp/points', async (req, reply) => {
+    const { zone, writable } = req.query;
+    if (zone !== undefined && !(DSP_ZONES as readonly string[]).includes(zone)) {
+      return reply.status(400).send({ error: 'bad_zone', message: `zone must be one of ${DSP_ZONES.join(', ')}` });
+    }
+    if (writable !== undefined && writable !== 'true' && writable !== 'false') {
+      return reply.status(400).send({ error: 'bad_writable', message: "writable must be 'true' or 'false'" });
+    }
+    const points = buildPointsView({
+      zone: zone as DspZone | undefined,
+      writable: writable === undefined ? undefined : writable === 'true',
+    });
+    return { points };
+  });
+
+  app.get('/api/v1/dsp/values', async () => buildValuesView(manager.getDspCache()));
+
+  app.get('/api/v1/dsp/router', async () => buildRouterView(manager.getDspCache()));
+
+  app.get('/api/v1/dsp/outputs', async () => buildOutputsView(manager.getDspCache()));
+
+  app.get('/api/v1/dsp/sakasti', async () => buildSakastiView(manager.getDspCache()));
+
+  app.get('/api/v1/dsp/inputs/video', async () => buildVideoInputsView(manager.getDspCache()));
 
   // 18. Multi-mix management: List all configured mixes and master levels
   app.get('/api/v1/mixes', async () => {

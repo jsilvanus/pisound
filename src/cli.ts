@@ -8,6 +8,15 @@ import type {
   MixMasterState,
   SystemSoundSnapshot,
 } from './types.js';
+import type { DspPoint } from './dsp/points.js';
+import type { DspSnapshotItem } from './dsp/values.js';
+import type {
+  MixerMainView,
+  NamedOutputView,
+  RouterView,
+  SakastiView,
+  VideoChannelView,
+} from './dsp/views.js';
 
 const API_BASE = process.env.PISOUND_API_URL || 'http://127.0.0.1:3105';
 
@@ -72,6 +81,150 @@ function printStatusTable(snapshot: SystemSoundSnapshot): void {
   printGroup('LANGATTOMAT KAPULAMIKROFONIT (1-4):', handhelds);
   printGroup('LANGATTOMAT MADONNAMIKROFONIT (5-14):', madonnas);
   printGroup('KIINTEÄT MIKROFONIT (1-12+):', wired);
+}
+
+const DSP_CELL_ON = '●';
+const DSP_CELL_OFF = '·';
+const DSP_CELL_UNKNOWN = '?';
+
+function fmtDb(v: number | null | undefined): string {
+  return v === null || v === undefined ? '?' : `${v.toFixed(1)} dB`;
+}
+
+function fmtHz(v: number | null | undefined): string {
+  return v === null || v === undefined ? '?' : `${v.toFixed(1)} Hz`;
+}
+
+function fmtMute(v: boolean | null | undefined): string {
+  if (v === null || v === undefined) return '?';
+  return v ? '\x1b[31mMUTED\x1b[0m' : '\x1b[32mopen\x1b[0m';
+}
+
+function fmtBypass(v: boolean | null | undefined): string {
+  if (v === null || v === undefined) return '?';
+  return v ? 'bypassed' : 'active';
+}
+
+async function runDspCommand(args: string[]): Promise<void> {
+  const sub = args[0];
+
+  if (sub === 'points') {
+    const params = new URLSearchParams();
+    const zoneIdx = args.indexOf('--zone');
+    if (zoneIdx !== -1) {
+      const zone = args[zoneIdx + 1];
+      if (!zone || zone.startsWith('--')) {
+        console.error(`Usage: pisound dsp points [--zone <pa|sakasti|stream|radio|input|meter>] [--writable]`);
+        process.exit(1);
+      }
+      params.set('zone', zone);
+    }
+    if (args.includes('--writable')) params.set('writable', 'true');
+    const query = params.toString() ? `?${params.toString()}` : '';
+    const res = await fetchJson<{ points: DspPoint[] }>(`/api/v1/dsp/points${query}`);
+    console.log(`\n\x1b[1m=== DSP POINTS (${res.points.length}) ===\x1b[0m`);
+    for (const p of res.points) {
+      const flags = `${p.writable ? 'rw' : 'ro'}${p.verified ? '' : ' unverified'}`;
+      console.log(`  ${p.id.padEnd(28)} ${p.zone.padEnd(8)} ${p.kind.padEnd(10)} ${flags.padEnd(14)} ${p.label}`);
+    }
+    console.log();
+    return;
+  }
+
+  if (sub === 'values') {
+    const res = await fetchJson<{ values: DspSnapshotItem[]; at: string }>('/api/v1/dsp/values');
+    console.log(`\n\x1b[1m=== DSP VALUES (${res.values.length}) at ${res.at} ===\x1b[0m`);
+    if (res.values.length === 0) {
+      console.log('  No values read yet (DSP offline, or no subscription answer received).');
+    }
+    for (const v of res.values) {
+      const shown = typeof v.value === 'number' ? v.value.toFixed(2) : v.value === null ? '-' : String(v.value);
+      console.log(
+        `  ${v.pointId.padEnd(28)} ${shown.padStart(12)}  raw=${v.raw === undefined ? '-' : v.raw}  pct=${v.percent === undefined ? '-' : v.percent.toFixed(2)}`,
+      );
+    }
+    console.log();
+    return;
+  }
+
+  if (sub === 'router') {
+    const res = await fetchJson<RouterView>('/api/v1/dsp/router');
+    const byKey = new Map(res.crosspoints.map((c) => [`${c.in}:${c.out}`, c]));
+    const cell = (inN: number, outN: number): string => {
+      const on = byKey.get(`${inN}:${outN}`)?.on;
+      if (on === null || on === undefined) return DSP_CELL_UNKNOWN;
+      return on ? DSP_CELL_ON : DSP_CELL_OFF;
+    };
+    console.log(`\n\x1b[1m=== DSP ROUTER P71 (rows: inputs, columns: outputs) ===\x1b[0m`);
+    console.log(`${' '.repeat(15)}${res.outputs.map((o) => String(o.n).padStart(3)).join('')}`);
+    for (const i of res.inputs) {
+      const cells = res.outputs.map((o) => `  ${cell(i.n, o.n)}`).join('');
+      console.log(`${String(i.n).padStart(2)} ${i.name.padEnd(12)}${cells}`);
+    }
+    console.log(`\nLegend: ${DSP_CELL_ON} on   ${DSP_CELL_OFF} off   ${DSP_CELL_UNKNOWN} not read yet`);
+    console.log(`Outputs:`);
+    for (const o of res.outputs) {
+      console.log(`  ${String(o.n).padStart(2)} ${o.name.padEnd(18)} [${o.zone}]`);
+    }
+    console.log();
+    return;
+  }
+
+  if (sub === 'outputs') {
+    const res = await fetchJson<{ outputs: NamedOutputView[]; mixerMains: MixerMainView[] }>('/api/v1/dsp/outputs');
+    console.log(`\n\x1b[1m=== DSP NAMED OUTPUTS ===\x1b[0m`);
+    for (const o of res.outputs) {
+      const parts: string[] = [];
+      if ('gainDb' in o) parts.push(`gain ${fmtDb(o.gainDb)}`);
+      if ('masterGainDb' in o) parts.push(`master ${fmtDb(o.masterGainDb)}`);
+      if ('muted' in o) parts.push(`mute ${fmtMute(o.muted)}`);
+      if ('gainMuted' in o) parts.push(`gain-stage mute ${fmtMute(o.gainMuted)}`);
+      if ('meterDb' in o) parts.push(`meter ${fmtDb(o.meterDb)}`);
+      if ('delayRaw' in o) parts.push(`delay raw ${o.delayRaw ?? '?'}`);
+      const sources = o.sources === null ? '?' : o.sources.length > 0 ? o.sources.join(', ') : '(none)';
+      console.log(`  ${o.name.padEnd(18)} [${o.zone}] ${parts.join(' | ')}`);
+      console.log(`    sources: ${sources}`);
+    }
+    console.log(`\n\x1b[1mMixer mains (router inputs, not outputs)\x1b[0m`);
+    for (const m of res.mixerMains) {
+      console.log(`  ${m.id.padEnd(14)} ${m.label}: gain ${fmtDb(m.gainDb)} | ${fmtMute(m.muted)}`);
+    }
+    console.log();
+    return;
+  }
+
+  if (sub === 'sakasti') {
+    const res = await fetchJson<SakastiView>('/api/v1/dsp/sakasti');
+    console.log(`\n\x1b[1m=== SAKASTI / SEIMI ===\x1b[0m`);
+    console.log(`Gain: ${fmtDb(res.gainDb)} | ${fmtMute(res.muted)}`);
+    console.log(`HPF:  ${fmtBypass(res.hpf.bypass)} | ${fmtHz(res.hpf.frequencyHz)}`);
+    console.log(`EQ bands:`);
+    for (const b of res.eq) {
+      const boost = b.boostCutRaw === null ? '?' : String(b.boostCutRaw);
+      const width = b.widthRaw === null ? '?' : String(b.widthRaw);
+      console.log(`  band ${b.band}: ${fmtBypass(b.bypass).padEnd(9)} ${fmtHz(b.frequencyHz).padStart(12)}  boost/cut raw ${boost}  width raw ${width}`);
+    }
+    console.log(`\nNote: ${res.note}\n`);
+    return;
+  }
+
+  if (sub === 'video') {
+    const res = await fetchJson<{ left: VideoChannelView; right: VideoChannelView }>('/api/v1/dsp/inputs/video');
+    console.log(`\n\x1b[1m=== VIDEOMIX INPUTS (card C ch3/ch4) ===\x1b[0m`);
+    for (const [label, ch] of [
+      ['VideoMix L', res.left],
+      ['VideoMix R', res.right],
+    ] as const) {
+      console.log(`  ${label.padEnd(12)} gain ${fmtDb(ch.gainDb)} | ${fmtMute(ch.muted)} | meter ${fmtDb(ch.meterDb)}`);
+    }
+    console.log();
+    return;
+  }
+
+  console.error(
+    `Usage: pisound dsp <points [--zone z] [--writable] | values | router | outputs | sakasti | video>`,
+  );
+  process.exit(1);
 }
 
 export async function runCli(): Promise<void> {
@@ -399,6 +552,11 @@ export async function runCli(): Promise<void> {
     process.exit(1);
   }
 
+  if (command === 'dsp') {
+    await runDspCommand(args.slice(1));
+    return;
+  }
+
   if (command === 'preset') {
     const target = args[1];
     if (!target) {
@@ -438,6 +596,12 @@ Usage:
   pisound wireless mute-all                Instantly mute all wireless mics
   pisound wireless all-on                  Unmute all wireless mics
   pisound preset <normal|mixer|open|mute>  Recall an audio routing preset
+  pisound dsp points [--zone z] [--writable] List DSP point catalog (zones: pa, sakasti, stream, radio, input, meter)
+  pisound dsp values                       Show cached DSP values (decoded, with raw)
+  pisound dsp router                       14x14 router matrix (● on, · off, ? not read)
+  pisound dsp outputs                      Named outputs: Main L/R, SUB, Sakasti, monitors, delays, radio, streams
+  pisound dsp sakasti                      Sakasti/Seimi gain, mute, HPF and EQ bands
+  pisound dsp video                        VideoMix L/R input gain, mute and meter
 `);
 }
 
