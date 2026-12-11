@@ -1,0 +1,724 @@
+openapi: 3.1.0
+info:
+  title: PiSound API
+  description: Sound and microphone controller service for BSS Soundweb London (HiQnet) in the Raspberry Pi production ecosystem
+  version: 1.0.0
+  contact:
+    name: Pi Broadcast Ecosystem
+  license:
+    name: MIT
+servers:
+  - url: http://localhost:3105
+    description: Local development server
+  - url: http://{host}:{port}
+    variables:
+      host:
+        default: localhost
+      port:
+        default: "3105"
+paths:
+  /health:
+    get:
+      summary: Health check with DSP status
+      operationId: getHealth
+      tags:
+        - Health
+      responses:
+        "200":
+          description: Service health and DSP connectivity status
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  status:
+                    type: string
+                    enum: ["ok", "degraded"]
+                  service:
+                    type: string
+                    example: pisound
+                  dsp:
+                    type: object
+                    properties:
+                      status:
+                        type: string
+                        enum: ["connected", "simulated", "offline"]
+                  mode:
+                    type: string
+                  soundweb:
+                    type: object
+
+  /api/v1/openapi.json:
+    get:
+      summary: Get OpenAPI specification
+      operationId: getOpenAPI
+      tags:
+        - Documentation
+      responses:
+        "200":
+          description: OpenAPI specification in JSON format
+
+  /api/v1/mics:
+    get:
+      summary: List all microphones
+      operationId: listMics
+      tags:
+        - Microphones
+      responses:
+        "200":
+          description: List of configured microphones
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  type: object
+                  properties:
+                    id:
+                      type: string
+                    label:
+                      type: string
+                    state:
+                      type: string
+                    gain:
+                      type: number
+                    muted:
+                      type: boolean
+
+  /api/v1/mics/{id}/state:
+    get:
+      summary: Get microphone state
+      operationId: getMicState
+      tags:
+        - Microphones
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Microphone state and settings
+          content:
+            application/json:
+              schema:
+                type: object
+        "404":
+          description: Microphone not found
+    post:
+      summary: Update microphone state
+      operationId: setMicState
+      tags:
+        - Microphones
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                muted:
+                  type: boolean
+                gain:
+                  type: number
+      responses:
+        "200":
+          description: Microphone state updated
+        "404":
+          description: Microphone not found
+        "400":
+          description: Invalid state data
+
+  /api/v1/mics/{id}/volume:
+    put:
+      summary: Set microphone volume
+      operationId: setMicVolume
+      tags:
+        - Microphones
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                level:
+                  type: number
+                  minimum: 0
+                  maximum: 100
+      responses:
+        "200":
+          description: Volume set
+        "404":
+          description: Microphone not found
+        "400":
+          description: Invalid volume level
+
+  /api/v1/profiles:
+    get:
+      summary: List input profiles
+      operationId: listProfiles
+      tags:
+        - Profiles
+      responses:
+        "200":
+          description: List of available input profiles
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  type: object
+                  properties:
+                    id:
+                      type: string
+                    name:
+                      type: string
+                    mics:
+                      type: array
+                      items:
+                        type: string
+
+  /api/v1/profiles/{id}:
+    get:
+      summary: Get profile details
+      operationId: getProfile
+      tags:
+        - Profiles
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Profile configuration
+        "404":
+          description: Profile not found
+    post:
+      summary: Activate profile
+      operationId: activateProfile
+      tags:
+        - Profiles
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Profile activated
+        "404":
+          description: Profile not found
+
+  /api/v1/agc:
+    get:
+      summary: Get AGC (Automatic Gain Control) settings
+      operationId: getAGC
+      tags:
+        - DSP
+      responses:
+        "200":
+          description: Current AGC configuration
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  enabled:
+                    type: boolean
+                  targetLevel:
+                    type: number
+                  gainMin:
+                    type: number
+                  gainMax:
+                    type: number
+
+  /api/v1/agc/proposal:
+    post:
+      summary: Propose AGC changes
+      operationId: proposeAGC
+      tags:
+        - DSP
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                enabled:
+                  type: boolean
+                targetLevel:
+                  type: number
+      responses:
+        "200":
+          description: AGC proposal created
+        "400":
+          description: Invalid AGC parameters
+
+  /api/v1/agc/proposal/accept:
+    post:
+      summary: Accept proposed AGC changes
+      operationId: acceptAGCProposal
+      tags:
+        - DSP
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                hash:
+                  type: string
+      responses:
+        "200":
+          description: AGC changes applied
+        "409":
+          description: Proposal hash mismatch or expired
+
+  /api/v1/eq:
+    get:
+      summary: Get EQ (Equalizer) settings
+      operationId: getEQ
+      tags:
+        - DSP
+      responses:
+        "200":
+          description: Current EQ configuration
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  type: object
+                  properties:
+                    band:
+                      type: string
+                    gain:
+                      type: number
+                    frequency:
+                      type: number
+
+  /api/v1/eq/proposal:
+    post:
+      summary: Propose EQ changes
+      operationId: proposeEQ
+      tags:
+        - DSP
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                changes:
+                  type: array
+                  items:
+                    type: object
+      responses:
+        "200":
+          description: EQ proposal created
+        "400":
+          description: Invalid EQ parameters
+
+  /api/v1/dsp/proposal:
+    post:
+      summary: Propose generic DSP changes
+      operationId: proposeDSP
+      tags:
+        - DSP
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                changes:
+                  type: array
+                  items:
+                    type: object
+                    properties:
+                      pointId:
+                        type: string
+                      value:
+                        type: number
+      responses:
+        "200":
+          description: DSP proposal created with confirmation token
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  hash:
+                    type: string
+                  proposal:
+                    type: object
+        "400":
+          description: Invalid DSP changes
+        "403":
+          description: DSP write disabled
+
+  /api/v1/dsp/proposal/confirm:
+    post:
+      summary: Confirm and apply DSP changes (2-step gate)
+      operationId: confirmDSPProposal
+      tags:
+        - DSP
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required:
+                - hash
+              properties:
+                hash:
+                  type: string
+      responses:
+        "200":
+          description: DSP changes applied
+        "409":
+          description: Hash mismatch, expired, or already applied
+        "410":
+          description: Proposal expired
+
+  /api/v1/points:
+    get:
+      summary: List DSP points (parameters)
+      operationId: listPoints
+      tags:
+        - DSP
+      responses:
+        "200":
+          description: List of DSP control points
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  type: object
+                  properties:
+                    pointId:
+                      type: string
+                    label:
+                      type: string
+                    value:
+                      type: number
+                    min:
+                      type: number
+                    max:
+                      type: number
+
+  /api/v1/points/{pointId}:
+    get:
+      summary: Get specific DSP point
+      operationId: getPoint
+      tags:
+        - DSP
+      parameters:
+        - name: pointId
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: DSP point details
+        "404":
+          description: Point not found
+
+  /api/v1/routing/presets:
+    get:
+      summary: List routing presets
+      operationId: listRoutingPresets
+      tags:
+        - Routing
+      responses:
+        "200":
+          description: List of available routing presets
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  type: object
+                  properties:
+                    id:
+                      type: string
+                    name:
+                      type: string
+                    description:
+                      type: string
+
+  /api/v1/routing/presets/{id}:
+    post:
+      summary: Apply routing preset
+      operationId: applyRoutingPreset
+      tags:
+        - Routing
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Routing preset applied
+        "404":
+          description: Preset not found
+
+  /api/v1/mixes:
+    get:
+      summary: List audio mixes
+      operationId: listMixes
+      tags:
+        - Mixes
+      responses:
+        "200":
+          description: List of audio mixes
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  type: object
+                  properties:
+                    id:
+                      type: string
+                    name:
+                      type: string
+                    muted:
+                      type: boolean
+                    level:
+                      type: number
+
+  /api/v1/mixes/{id}:
+    get:
+      summary: Get mix details
+      operationId: getMix
+      tags:
+        - Mixes
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Mix configuration
+        "404":
+          description: Mix not found
+    post:
+      summary: Update mix settings
+      operationId: setMix
+      tags:
+        - Mixes
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                muted:
+                  type: boolean
+                level:
+                  type: number
+      responses:
+        "200":
+          description: Mix updated
+        "404":
+          description: Mix not found
+
+  /api/v1/mixes/{id}/fader:
+    put:
+      summary: Set mix fader level
+      operationId: setMixFader
+      tags:
+        - Mixes
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                level:
+                  type: number
+                  minimum: 0
+                  maximum: 100
+      responses:
+        "200":
+          description: Fader level set
+        "404":
+          description: Mix not found
+
+  /api/v1/channels:
+    get:
+      summary: List audio channels
+      operationId: listChannels
+      tags:
+        - Channels
+      responses:
+        "200":
+          description: List of audio channels
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  type: object
+                  properties:
+                    id:
+                      type: string
+                    label:
+                      type: string
+                    input:
+                      type: string
+                    output:
+                      type: string
+
+  /api/v1/channels/{id}:
+    get:
+      summary: Get channel details
+      operationId: getChannel
+      tags:
+        - Channels
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Channel configuration
+        "404":
+          description: Channel not found
+    post:
+      summary: Update channel settings
+      operationId: setChannel
+      tags:
+        - Channels
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                input:
+                  type: string
+                output:
+                  type: string
+                gain:
+                  type: number
+      responses:
+        "200":
+          description: Channel updated
+        "404":
+          description: Channel not found
+
+  /api/v1/telemetry:
+    get:
+      summary: Get service telemetry
+      operationId: getTelemetry
+      tags:
+        - Telemetry
+      responses:
+        "200":
+          description: Service performance telemetry
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  uptime:
+                    type: number
+                  requestCount:
+                    type: integer
+                  errorCount:
+                    type: integer
+                  dspLatency:
+                    type: number
+
+  /api/v1/events:
+    get:
+      summary: Stream events (Server-Sent Events)
+      operationId: streamEvents
+      tags:
+        - Events
+      responses:
+        "200":
+          description: Event stream opened
+          content:
+            text/event-stream:
+              schema:
+                type: string
+
+tags:
+  - name: Health
+    description: Service health and status
+  - name: Documentation
+    description: API documentation
+  - name: Microphones
+    description: Microphone management and control
+  - name: Profiles
+    description: Input profile management
+  - name: DSP
+    description: Digital Signal Processing parameters and 2-step change gate
+  - name: Routing
+    description: Audio routing presets
+  - name: Mixes
+    description: Audio mix management
+  - name: Channels
+    description: Audio channel management
+  - name: Telemetry
+    description: Service performance telemetry
+  - name: Events
+    description: Real-time event streaming
+
+x-pi-port: 3105
+x-pi-service-type: http-service
+x-pi-generated-at: 2026-12-11T14:31:00Z
