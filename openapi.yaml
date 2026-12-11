@@ -1,16 +1,16 @@
 openapi: 3.1.0
 info:
   title: PiSound API
-  description: Sound/Microphone Controller for broadcast audio mixing and DSP management via BSS Soundweb London (HiQnet) protocol
+  description: Sound, microphone and DSP controller for the BSS Soundweb London BLU-100 (HiQnet London DI). Write safety for the DSP via change gate confirmation. Zone pa writes require two-step confirmation. AGC gate controls the fader rider.
   version: 0.1.0
   contact:
     name: Pi Ecosystem Team
+  x-serviceName: pisound
+  x-servicePort: 3105
 
 servers:
-  - url: http://localhost:3105
-    description: Local development server
   - url: http://{host}:{port}
-    description: Configurable host and port
+    description: pisound service
     variables:
       host:
         default: localhost
@@ -20,30 +20,29 @@ servers:
         description: Server port
 
 tags:
-  - name: Health & Status
-    description: Service health, status, and probe endpoints
+  - name: Health & Core
+    description: Health, probe, status, profiles, events and OpenAPI documentation
   - name: Microphones
-    description: Microphone management, state, and configuration
-  - name: Groups
-    description: Bulk microphone group operations
+    description: Microphone channels and groups. State changes are proposals through the DSP write gate
+  - name: Mixes
+    description: Audio mixes (sali, striimi, webradio) and channel sends
   - name: Presets
-    description: Routing preset recall and system resets
-  - name: DSP Gate
-    description: DSP change proposal, confirmation, and audit
+    description: Routing presets and system reset
   - name: DSP Read
-    description: DSP value cache and catalog queries
-  - name: Events
-    description: Real-time event streaming
+    description: Read-only DSP views from the value cache
+  - name: DSP Write
+    description: DSP change gate, proposals and confirmation
 
 paths:
   /health:
     get:
-      tags: [Health & Status]
-      summary: Service health check
-      description: Returns comprehensive service health including DSP connection status, active microphones, and telemetry state
+      tags: [Health & Core]
+      summary: Service health
+      description: Health check including DSP status, write gate state, AGC gate state, and active microphones
+      operationId: getHealth
       responses:
         "200":
-          description: Service is operational
+          description: Health status
           content:
             application/json:
               schema:
@@ -60,7 +59,8 @@ paths:
                     properties:
                       status:
                         type: string
-                        enum: [connected, disconnected, simulated]
+                      connected:
+                        type: boolean
                   mode:
                     type: string
                   soundweb:
@@ -79,14 +79,17 @@ paths:
 
   /api/v1/openapi.json:
     get:
-      tags: [Health & Status]
-      summary: Retrieve OpenAPI specification
-      description: Returns the complete OpenAPI 3.1.0 specification for this service
+      tags: [Health & Core]
+      summary: OpenAPI document
+      description: Returns docs/openapi.json as shipped with the service
+      operationId: getOpenApi
       responses:
         "200":
-          description: OpenAPI specification
+          description: OpenAPI 3.1 document
           content:
-            application/json: {}
+            application/json:
+              schema:
+                type: object
         "503":
           description: OpenAPI document unavailable
           content:
@@ -96,60 +99,76 @@ paths:
                 properties:
                   error:
                     type: string
-                  message:
-                    type: string
 
   /api/v1/probe:
     get:
-      tags: [Health & Status]
-      summary: Active DSP probe
-      description: Probes the DSP and ecosystem configuration
+      tags: [Health & Core]
+      summary: Active probe of DSP and gateway
+      operationId: probeGet
       parameters:
         - name: gateway
           in: query
           schema:
             type: string
+            format: uri
         - name: timeoutMs
           in: query
           schema:
             type: integer
+            minimum: 1
       responses:
         "200":
           description: Probe result
+          content:
+            application/json:
+              schema:
+                type: object
+
     post:
-      tags: [Health & Status]
-      summary: Active DSP probe (POST variant)
-      description: Probes the DSP and ecosystem configuration
+      tags: [Health & Core]
+      summary: Active probe (POST variant)
+      operationId: probePost
       parameters:
         - name: gateway
           in: query
           schema:
             type: string
+            format: uri
         - name: timeoutMs
           in: query
           schema:
             type: integer
+            minimum: 1
       responses:
         "200":
           description: Probe result
+          content:
+            application/json:
+              schema:
+                type: object
 
   /api/v1/status:
     get:
-      tags: [Health & Status]
-      summary: Full system status snapshot
-      description: Returns complete system state including all channels, write gate, and AGC gate status
+      tags: [Health & Core]
+      summary: Full system snapshot
+      operationId: getStatus
       responses:
         "200":
-          description: Full system status
+          description: Complete system state
+          content:
+            application/json:
+              schema:
+                type: object
 
   /api/v1/profiles:
     get:
-      tags: [Microphones]
-      summary: List available input profiles
-      description: Returns all available microphone input profiles (speech, vocal, guitar, piano, choir, organ, drums)
+      tags: [Health & Core]
+      summary: List input profiles
+      description: Returns available microphone input profiles (speech, vocal, choir, etc.)
+      operationId: listProfiles
       responses:
         "200":
-          description: List of profiles
+          description: Input profiles
           content:
             application/json:
               schema:
@@ -157,27 +176,27 @@ paths:
                 properties:
                   profiles:
                     type: array
+                    items:
+                      type: object
 
   /api/v1/mics:
     get:
       tags: [Microphones]
-      summary: List all microphones
-      description: Returns all microphones, optionally filtered by group or wireless type
+      summary: List microphones
+      operationId: listMics
       parameters:
         - name: group
           in: query
           schema:
             type: string
-            description: Filter by microphone group
         - name: wireless
           in: query
           schema:
             type: string
-            enum: ["true", "false"]
-            description: Filter by wireless type
+            enum: [true, false]
       responses:
         "200":
-          description: List of microphones
+          description: Microphone list
           content:
             application/json:
               schema:
@@ -187,12 +206,14 @@ paths:
                     type: integer
                   channels:
                     type: array
+                    items:
+                      type: object
 
   /api/v1/mics/{id}:
     get:
       tags: [Microphones]
       summary: Get microphone state
-      description: Returns the current state of a specific microphone
+      operationId: getMic
       parameters:
         - name: id
           in: path
@@ -202,6 +223,10 @@ paths:
       responses:
         "200":
           description: Microphone state
+          content:
+            application/json:
+              schema:
+                type: object
         "404":
           description: Microphone not found
           content:
@@ -215,8 +240,9 @@ paths:
   /api/v1/mics/{id}/state:
     post:
       tags: [Microphones]
-      summary: Propose mic state (ON/OFF)
-      description: Proposes a mic ON/OFF state change. Applied after DSP gate confirmation.
+      summary: Set microphone state
+      description: Proposes turning mic ON or OFF (requires gate confirmation)
+      operationId: setMicState
       parameters:
         - name: id
           in: path
@@ -229,13 +255,13 @@ paths:
           application/json:
             schema:
               type: object
+              required: [on]
               properties:
                 on:
                   type: boolean
-              required: [on]
       responses:
         "202":
-          description: Proposal accepted and pending
+          description: Proposal created
           content:
             application/json:
               schema:
@@ -248,15 +274,20 @@ paths:
                   proposal:
                     type: object
         "400":
-          description: Invalid request
-        "404":
-          description: Microphone not found
+          description: Invalid payload
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  error:
+                    type: string
 
   /api/v1/mics/{id}/toggle:
     post:
       tags: [Microphones]
-      summary: Propose toggle mic state
-      description: Proposes toggling the mic ON/OFF state
+      summary: Toggle microphone state
+      operationId: toggleMic
       parameters:
         - name: id
           in: path
@@ -265,15 +296,17 @@ paths:
             type: string
       responses:
         "202":
-          description: Proposal accepted and pending
-        "404":
-          description: Microphone not found
+          description: Proposal created
+          content:
+            application/json:
+              schema:
+                type: object
 
   /api/v1/mics/{id}/solo:
     post:
       tags: [Microphones]
-      summary: Propose solo mic
-      description: Proposes soloing this microphone (muting others in zone)
+      summary: Solo microphone
+      operationId: soloMic
       parameters:
         - name: id
           in: path
@@ -282,15 +315,17 @@ paths:
             type: string
       responses:
         "202":
-          description: Proposal accepted and pending
-        "404":
-          description: Microphone not found
+          description: Proposal created
+          content:
+            application/json:
+              schema:
+                type: object
 
   /api/v1/mics/{id}/volume:
     post:
       tags: [Microphones]
-      summary: Propose mic volume (fader)
-      description: Proposes a volume change for the microphone fader
+      summary: Set microphone volume
+      operationId: setMicVolume
       parameters:
         - name: id
           in: path
@@ -303,23 +338,33 @@ paths:
           application/json:
             schema:
               type: object
+              required: [volumePercent]
               properties:
                 volumePercent:
                   type: number
-              required: [volumePercent]
       responses:
         "202":
-          description: Proposal accepted and pending
+          description: Proposal created
+          content:
+            application/json:
+              schema:
+                type: object
         "400":
-          description: Invalid request
-        "404":
-          description: Microphone not found
+          description: Invalid volume value
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  error:
+                    type: string
 
   /api/v1/mics/{id}/profile:
     post:
       tags: [Microphones]
-      summary: Propose input profile
-      description: Proposes changing the input profile (speech, vocal, guitar, piano, choir, organ, drums)
+      summary: Set microphone input profile
+      description: Sets profile like speech, vocal, choir, organ, etc.
+      operationId: setMicProfile
       parameters:
         - name: id
           in: path
@@ -332,23 +377,32 @@ paths:
           application/json:
             schema:
               type: object
+              required: [profile]
               properties:
                 profile:
                   type: string
-              required: [profile]
       responses:
         "202":
-          description: Proposal accepted and pending
+          description: Proposal created
+          content:
+            application/json:
+              schema:
+                type: object
         "400":
-          description: Invalid request
-        "404":
-          description: Microphone not found
+          description: Invalid profile
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  error:
+                    type: string
 
   /api/v1/mics/{id}/agc:
     get:
       tags: [Microphones]
-      summary: Get AGC settings for microphone
-      description: Returns current Automatic Gain Control settings
+      summary: Get AGC settings
+      operationId: getMicAgc
       parameters:
         - name: id
           in: path
@@ -358,12 +412,24 @@ paths:
       responses:
         "200":
           description: AGC settings
+          content:
+            application/json:
+              schema:
+                type: object
         "404":
           description: Microphone not found
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  error:
+                    type: string
+
     post:
       tags: [Microphones]
-      summary: Set AGC settings for microphone
-      description: Updates Automatic Gain Control settings
+      summary: Set AGC settings
+      operationId: setMicAgc
       parameters:
         - name: id
           in: path
@@ -379,16 +445,25 @@ paths:
       responses:
         "200":
           description: AGC settings updated
+          content:
+            application/json:
+              schema:
+                type: object
         "400":
-          description: Invalid request
-        "404":
-          description: Microphone not found
+          description: Invalid settings
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  error:
+                    type: string
 
   /api/v1/mics/{id}/eq:
     get:
       tags: [Microphones]
-      summary: Get EQ settings for microphone
-      description: Returns current equalization settings
+      summary: Get EQ settings
+      operationId: getMicEq
       parameters:
         - name: id
           in: path
@@ -398,12 +473,24 @@ paths:
       responses:
         "200":
           description: EQ settings
+          content:
+            application/json:
+              schema:
+                type: object
         "404":
           description: Microphone not found
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  error:
+                    type: string
+
     post:
       tags: [Microphones]
-      summary: Set EQ settings for microphone
-      description: Updates equalization settings
+      summary: Set EQ settings
+      operationId: setMicEq
       parameters:
         - name: id
           in: path
@@ -419,16 +506,25 @@ paths:
       responses:
         "200":
           description: EQ settings updated
+          content:
+            application/json:
+              schema:
+                type: object
         "400":
-          description: Invalid request
-        "404":
-          description: Microphone not found
+          description: Invalid settings
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  error:
+                    type: string
 
   /api/v1/mics/{id}/meter:
     post:
       tags: [Microphones]
-      summary: Update live meter reading
-      description: Updates the live peak meter from telemetry
+      summary: Update meter reading
+      operationId: updateMicMeter
       parameters:
         - name: id
           in: path
@@ -441,23 +537,23 @@ paths:
           application/json:
             schema:
               type: object
+              required: [peakDbfs]
               properties:
                 peakDbfs:
                   type: number
-              required: [peakDbfs]
       responses:
         "200":
           description: Meter updated
-        "400":
-          description: Invalid request
-        "404":
-          description: Microphone not found
+          content:
+            application/json:
+              schema:
+                type: object
 
   /api/v1/groups/{group}/mute-all:
     post:
-      tags: [Groups]
+      tags: [Microphones]
       summary: Mute microphone group
-      description: Proposes bulk mute of a microphone group
+      operationId: muteGroup
       parameters:
         - name: group
           in: path
@@ -467,15 +563,26 @@ paths:
             enum: [handheld, madonna, wired, wireless, all]
       responses:
         "202":
-          description: Proposal accepted and pending
+          description: Proposal created
+          content:
+            application/json:
+              schema:
+                type: object
         "400":
           description: Invalid group
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  error:
+                    type: string
 
   /api/v1/groups/{group}/unmute-all:
     post:
-      tags: [Groups]
+      tags: [Microphones]
       summary: Unmute microphone group
-      description: Proposes bulk unmute of a microphone group
+      operationId: unmuteGroup
       parameters:
         - name: group
           in: path
@@ -485,69 +592,166 @@ paths:
             enum: [handheld, madonna, wired, wireless, all]
       responses:
         "202":
-          description: Proposal accepted and pending
+          description: Proposal created
+          content:
+            application/json:
+              schema:
+                type: object
         "400":
           description: Invalid group
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  error:
+                    type: string
 
-  /api/v1/presets/{preset}:
-    post:
-      tags: [Presets]
-      summary: Recall routing preset
-      description: Proposes recalling a routing preset by name or number
+  /api/v1/mixes:
+    get:
+      tags: [Mixes]
+      summary: List mixes
+      operationId: listMixes
+      responses:
+        "200":
+          description: Mixes and master states
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  mixes:
+                    type: array
+                    items:
+                      type: object
+                  masterStates:
+                    type: object
+
+  /api/v1/mixes/{mixId}:
+    get:
+      tags: [Mixes]
+      summary: Get mix state
+      operationId: getMix
       parameters:
-        - name: preset
+        - name: mixId
           in: path
           required: true
           schema:
             type: string
       responses:
-        "202":
-          description: Proposal accepted and pending
-        "400":
-          description: Invalid preset
-        "409":
-          description: DSP gate error
-
-  /api/v1/reset:
-    post:
-      tags: [Presets]
-      summary: Reset to defaults
-      description: Proposes resetting mixer and channels to church defaults
-      responses:
-        "202":
-          description: Proposal accepted and pending
-        "409":
-          description: DSP gate error
-
-  /api/v1/dsp/changes:
-    get:
-      tags: [DSP Gate]
-      summary: List DSP changes and audit log
-      description: Returns pending proposals and audit history
-      responses:
         "200":
-          description: DSP changes and audit
+          description: Mix configuration and routing
+          content:
+            application/json:
+              schema:
+                type: object
+        "404":
+          description: Mix not found
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  error:
+                    type: string
+
+  /api/v1/mixes/{mixId}/master/volume:
     post:
-      tags: [DSP Gate]
-      summary: Propose DSP point changes
-      description: Proposes changes to DSP points
+      tags: [Mixes]
+      summary: Set mix master volume
+      operationId: setMixMasterVolume
+      parameters:
+        - name: mixId
+          in: path
+          required: true
+          schema:
+            type: string
       requestBody:
-        required: false
+        required: true
         content:
-          application/json: {}
+          application/json:
+            schema:
+              type: object
+              required: [volumePercent]
+              properties:
+                volumePercent:
+                  type: number
       responses:
         "202":
-          description: Proposal accepted and pending
+          description: Proposal created
+          content:
+            application/json:
+              schema:
+                type: object
         "400":
-          description: Invalid request
+          description: Invalid volume
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  error:
+                    type: string
 
-  /api/v1/dsp/changes/{id}/confirm:
+  /api/v1/mixes/{mixId}/master/mute:
     post:
-      tags: [DSP Gate]
-      summary: Confirm DSP change
-      description: Confirms a pending DSP change (step 1 or 2)
+      tags: [Mixes]
+      summary: Set mix master mute
+      operationId: setMixMasterMute
       parameters:
-        - name: id
+        - name: mixId
+          in: path
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [muted]
+              properties:
+                muted:
+                  type: boolean
+      responses:
+        "202":
+          description: Proposal created
+          content:
+            application/json:
+              schema:
+                type: object
+        "400":
+          description: Invalid mute value
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  error:
+                    type: string
+        "409":
+          description: Mix does not support mute
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  error:
+                    type: string
+
+  /api/v1/mixes/{mixId}/channels/{channelId}:
+    post:
+      tags: [Mixes]
+      summary: Set channel routing in mix
+      operationId: setMixChannel
+      parameters:
+        - name: mixId
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: channelId
           in: path
           required: true
           schema:
@@ -558,6 +762,114 @@ paths:
           application/json:
             schema:
               type: object
+              properties:
+                enabled:
+                  type: boolean
+                volumePercent:
+                  type: number
+      responses:
+        "202":
+          description: Proposal created
+          content:
+            application/json:
+              schema:
+                type: object
+
+  /api/v1/mixes/{mixId}/channels/{channelId}/toggle:
+    post:
+      tags: [Mixes]
+      summary: Toggle channel in mix
+      operationId: toggleMixChannel
+      parameters:
+        - name: mixId
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: channelId
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "202":
+          description: Proposal created
+          content:
+            application/json:
+              schema:
+                type: object
+
+  /api/v1/presets/{preset}:
+    post:
+      tags: [Presets]
+      summary: Recall routing preset
+      description: Recalls a preset configuration (zone pa, requires confirmation)
+      operationId: recallPreset
+      parameters:
+        - name: preset
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "202":
+          description: Proposal created
+          content:
+            application/json:
+              schema:
+                type: object
+        "400":
+          description: Invalid preset
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  error:
+                    type: string
+
+  /api/v1/reset:
+    post:
+      tags: [Presets]
+      summary: Reset to defaults
+      description: Proposes reset of mixer and channels to church defaults (zone pa)
+      operationId: resetMixer
+      responses:
+        "202":
+          description: Proposal created
+          content:
+            application/json:
+              schema:
+                type: object
+        "400":
+          description: Reset not available
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  error:
+                    type: string
+
+  /api/v1/dsp/changes/{id}/confirm:
+    post:
+      tags: [DSP Write]
+      summary: Confirm DSP change
+      description: Confirms a pending DSP change. Zone pa changes require step 1 then step 2 with restatementHash
+      operationId: confirmDspChange
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [step]
               properties:
                 step:
                   type: integer
@@ -567,132 +879,177 @@ paths:
       responses:
         "200":
           description: Change confirmed
+          content:
+            application/json:
+              schema:
+                type: object
         "400":
-          description: Invalid request
+          description: Invalid step
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  error:
+                    type: string
         "409":
-          description: DSP gate error
+          description: State mismatch or timeout
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  error:
+                    type: string
 
-  /api/v1/dsp/sakasti:
-    post:
-      tags: [DSP Gate]
-      summary: Propose Sakasti (Soundweb) changes
-      description: Proposes changes via Sakasti
-      requestBody:
-        required: false
-        content:
-          application/json: {}
-      responses:
-        "202":
-          description: Proposal accepted and pending
-        "400":
-          description: Invalid request
-
-  /api/v1/dsp/router/{in}/{out}:
-    post:
-      tags: [DSP Gate]
-      summary: Propose router connection
-      description: Proposes a router connection between input and output
-      parameters:
-        - name: in
-          in: path
-          required: true
-          schema:
-            type: string
-        - name: out
-          in: path
-          required: true
-          schema:
-            type: string
-      requestBody:
-        required: false
-        content:
-          application/json: {}
-      responses:
-        "202":
-          description: Proposal accepted and pending
-        "400":
-          description: Invalid request
-
-  /api/v1/dsp/inputs/video:
-    post:
-      tags: [DSP Gate]
-      summary: Propose video input changes
-      description: Proposes changes to video input configuration
-      requestBody:
-        required: false
-        content:
-          application/json: {}
-      responses:
-        "202":
-          description: Proposal accepted and pending
-        "400":
-          description: Invalid request
-
-  /api/v1/dsp/gate:
+  /api/v1/dsp/changes:
     get:
-      tags: [DSP Gate]
-      summary: Get write gate state
-      description: Returns the soft write gate state (off or confirm)
+      tags: [DSP Write]
+      summary: Get change gate status
+      operationId: getDspChanges
       responses:
         "200":
-          description: Write gate state
-    put:
-      tags: [DSP Gate]
-      summary: Set write gate mode
-      description: Updates the soft write gate mode
+          description: Gate status and audit log
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  mode:
+                    type: string
+                  writeGate:
+                    type: object
+                  changes:
+                    type: array
+                    items:
+                      type: object
+                  audit:
+                    type: array
+                    items:
+                      type: object
+
+    post:
+      tags: [DSP Write]
+      summary: Propose DSP point changes
+      operationId: proposeDspChanges
       requestBody:
         required: true
         content:
           application/json:
             schema:
               type: object
+      responses:
+        "202":
+          description: Proposal created
+          content:
+            application/json:
+              schema:
+                type: object
+        "400":
+          description: Invalid changes
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  error:
+                    type: string
+
+  /api/v1/dsp/gate:
+    get:
+      tags: [DSP Write]
+      summary: Get write gate state
+      operationId: getDspGate
+      responses:
+        "200":
+          description: Gate state
+          content:
+            application/json:
+              schema:
+                type: object
+
+    put:
+      tags: [DSP Write]
+      summary: Set write gate mode
+      operationId: setDspGate
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [mode]
               properties:
                 mode:
                   type: string
                   enum: [off, confirm]
-              required: [mode]
       responses:
         "200":
           description: Gate mode updated
+          content:
+            application/json:
+              schema:
+                type: object
         "400":
-          description: Invalid request
+          description: Invalid mode
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  error:
+                    type: string
 
   /api/v1/agc/gate:
     get:
-      tags: [DSP Gate]
+      tags: [DSP Write]
       summary: Get AGC gate state
-      description: Returns the soft AGC gate state
+      operationId: getAgcGate
       responses:
         "200":
           description: AGC gate state
+          content:
+            application/json:
+              schema:
+                type: object
+
     put:
-      tags: [DSP Gate]
+      tags: [DSP Write]
       summary: Set AGC gate mode
-      description: Updates the soft AGC gate mode
+      operationId: setAgcGate
       requestBody:
         required: true
         content:
           application/json:
             schema:
               type: object
+              required: [mode]
               properties:
                 mode:
                   type: string
                   enum: [off, bypass]
-              required: [mode]
       responses:
         "200":
-          description: Gate mode updated
+          description: AGC gate mode updated
+          content:
+            application/json:
+              schema:
+                type: object
         "400":
-          description: Invalid request
-        "409":
-          description: AGC gate error
+          description: Invalid mode
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  error:
+                    type: string
 
   /api/v1/dsp/points:
     get:
       tags: [DSP Read]
-      summary: Query DSP points catalog
-      description: Lists DSP points with optional filtering by zone and writeability
+      summary: Get DSP points catalog
+      operationId: getDspPoints
       parameters:
         - name: zone
           in: query
@@ -702,83 +1059,103 @@ paths:
           in: query
           schema:
             type: string
+            enum: [true, false]
       responses:
         "200":
-          description: DSP points catalog
+          description: DSP points
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  points:
+                    type: array
+                    items:
+                      type: object
         "400":
-          description: Invalid zone
+          description: Invalid query
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  error:
+                    type: string
 
   /api/v1/dsp/values:
     get:
       tags: [DSP Read]
-      summary: Get cached DSP values
-      description: Returns all cached DSP point values
+      summary: Get DSP point values
+      operationId: getDspValues
       responses:
         "200":
-          description: DSP values cache
+          description: Current DSP values
+          content:
+            application/json:
+              schema:
+                type: object
 
   /api/v1/dsp/router:
     get:
       tags: [DSP Read]
-      summary: Get router view
-      description: Returns router connection configuration
+      summary: Get routing matrix
+      operationId: getDspRouter
       responses:
         "200":
-          description: Router view
+          description: Routing configuration
+          content:
+            application/json:
+              schema:
+                type: object
 
   /api/v1/dsp/outputs:
     get:
       tags: [DSP Read]
-      summary: Get outputs view
-      description: Returns output configuration
+      summary: Get output configuration
+      operationId: getDspOutputs
       responses:
         "200":
-          description: Outputs view
+          description: Output settings
+          content:
+            application/json:
+              schema:
+                type: object
 
   /api/v1/dsp/sakasti:
     get:
       tags: [DSP Read]
-      summary: Get Sakasti (Soundweb) view
-      description: Returns Soundweb London (HiQnet) configuration
+      summary: Get Sakasti speaker config
+      operationId: getDspSakasti
       responses:
         "200":
-          description: Sakasti view
+          description: Sakasti configuration
+          content:
+            application/json:
+              schema:
+                type: object
 
   /api/v1/dsp/inputs/video:
     get:
       tags: [DSP Read]
-      summary: Get video inputs view
-      description: Returns video input configuration
+      summary: Get video inputs
+      operationId: getVideoInputs
       responses:
         "200":
-          description: Video inputs view
-
-  /api/v1/dsp/gate:
-    get:
-      tags: [DSP Read]
-      summary: Get write gate state
-      description: Returns the write gate status
-      responses:
-        "200":
-          description: Write gate state
-
-  /api/v1/mixes:
-    get:
-      tags: [DSP Read]
-      summary: Get mixing configuration
-      description: Returns mix settings and configuration
-      responses:
-        "200":
-          description: Mixing configuration
+          description: Video input configuration
+          content:
+            application/json:
+              schema:
+                type: object
 
   /api/v1/events:
     get:
-      tags: [Events]
-      summary: Real-time event stream
-      description: Server-sent event stream for real-time updates
+      tags: [Health & Core]
+      summary: Event stream
+      description: Server-Sent Events stream for real-time DSP, mic and mix updates
+      operationId: eventStream
       responses:
         "200":
-          description: Event stream opened
+          description: Connected to event stream
           content:
             text/event-stream: {}
 
@@ -790,4 +1167,6 @@ components:
         error:
           type: string
         message:
+          type: string
+        code:
           type: string
