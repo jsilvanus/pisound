@@ -31,7 +31,8 @@
   "files": [
     "dist",
     "bin",
-    "docs/openapi.json"
+    "docs/openapi.json",
+    "openapi.yaml"
   ],
   "pi": {
     "service": "pisound",
