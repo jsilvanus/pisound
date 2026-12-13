@@ -111,6 +111,8 @@ export interface EffectiveCatalog {
   find(idOrRawKeyOrSlugOrAlias: string): EffectivePoint | undefined;
   /** All points in catalog order. */
   list(): EffectivePoint[];
+  /** SHA-256 of the design file the generated catalog was imported from. Absent for the built-in catalog. */
+  catalogSha256?: string;
 }
 
 function isPlainObject(v: unknown): v is Record<string, unknown> {
@@ -371,5 +373,8 @@ export function buildGeneratedEffectiveCatalog(
   labels: LabelLayer | null,
   extraWarnings: readonly string[] = [],
 ): EffectiveCatalog {
-  return buildEffectiveCatalog('generated', basePointsFromGenerated(catalog), labels, extraWarnings);
+  return {
+    ...buildEffectiveCatalog('generated', basePointsFromGenerated(catalog), labels, extraWarnings),
+    catalogSha256: catalog.source.sha256,
+  };
 }

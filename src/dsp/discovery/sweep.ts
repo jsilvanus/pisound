@@ -402,10 +402,22 @@ export interface SweepRunnerOptions {
   keep?: number;
 }
 
+/** A finished sweep, kept for the drift report. */
+export interface CompletedSweep {
+  id: string;
+  finishedAt: string;
+  selection: SweepSelection;
+  /** Raw keys that gave a value (also points read from the cache). */
+  confirmed: string[];
+  /** Raw keys that gave no value. */
+  unconfirmed: string[];
+}
+
 /** Runs sweeps one at a time and keeps the last few jobs in memory. */
 export class SweepRunner {
   private readonly jobs = new Map<string, SweepJob>();
   private runningId: string | undefined;
+  private completed: CompletedSweep | undefined;
   private readonly opts: SweepRunnerOptions;
 
   constructor(opts: SweepRunnerOptions) {
@@ -455,6 +467,16 @@ export class SweepRunner {
     return { id };
   }
 
+  /**
+   * The last sweep that finished without failing, with the raw keys it confirmed and left
+   * unconfirmed. Kept even after the job itself is pruned. Used by the drift report (B9).
+   */
+  lastCompleted(): CompletedSweep | undefined {
+    return this.completed
+      ? { ...this.completed, selection: { ...this.completed.selection }, confirmed: [...this.completed.confirmed], unconfirmed: [...this.completed.unconfirmed] }
+      : undefined;
+  }
+
   /** A copy of the job, or undefined for an unknown or pruned id. */
   get(id: string): SweepJob | undefined {
     const job = this.jobs.get(id);
@@ -472,6 +494,7 @@ export class SweepRunner {
 
   /** Never rejects: a failure is recorded on the job. */
   private async run(job: SweepJob, points: readonly EffectivePoint[]): Promise<void> {
+    let outcome: SweepResult | undefined;
     try {
       const result = await sweepRead(
         points.map((p) => ({ key: p.key, objectAddress: p.objectAddress, paramId: p.paramId, subscribable: p.subscribable })),
@@ -491,11 +514,21 @@ export class SweepRunner {
         notSubscribable: result.skippedNotSubscribable.length,
       };
       job.state = 'done';
+      outcome = result;
     } catch (err: unknown) {
       job.state = 'failed';
       job.error = err instanceof Error ? err.message : String(err);
     } finally {
       job.finishedAt = new Date().toISOString();
+      if (outcome) {
+        this.completed = {
+          id: job.id,
+          finishedAt: job.finishedAt,
+          selection: job.selection,
+          confirmed: outcome.confirmed,
+          unconfirmed: outcome.unconfirmed,
+        };
+      }
       this.runningId = undefined;
     }
   }

@@ -475,6 +475,71 @@ async function runDspSweep(args: string[]): Promise<void> {
   for (const key of job.unconfirmed) console.log(`  no answer: ${key}`);
 }
 
+interface DriftView {
+  state: 'ok' | 'no_sweep';
+  hint?: string;
+  sweepAt: string | null;
+  catalogStale: boolean;
+  unconfirmed: { key: string; label: string }[];
+  differing: { key: string; label: string; decoded: { design: unknown; live: unknown; unit: string | null }; notable: boolean }[];
+  counts: { unconfirmed: number; confirmed: number; differing: number; notable: number };
+  warnings: string[];
+}
+
+/**
+ * `pisound dsp drift [--object addr] [--json]`: the last sweep against the design values. Read only.
+ * Lists points the DSP did not answer, and confirmed points whose live value differs from the design
+ * (mutes and gains that differ are marked as notable). --json prints the report as it is.
+ */
+async function runDspDrift(args: string[]): Promise<void> {
+  const usage = 'Usage: pisound dsp drift [--object <address>] [--json]';
+  const params = new URLSearchParams();
+  let json = false;
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i];
+    if (a === '--json') {
+      json = true;
+    } else if (a === '--object') {
+      const value = args[i + 1];
+      if (!value || value.startsWith('--')) {
+        console.error(usage);
+        process.exit(1);
+      }
+      params.set('objectAddress', value);
+      i++;
+    } else {
+      console.error(usage);
+      process.exit(1);
+    }
+  }
+  const query = params.toString() ? `?${params.toString()}` : '';
+  const view = await fetchJson<DriftView>(`/api/v1/dsp/drift${query}`);
+  if (json) {
+    console.log(JSON.stringify(view, null, 2));
+    return;
+  }
+  if (view.state === 'no_sweep') {
+    console.log(view.hint ?? 'No sweep has run yet.');
+    return;
+  }
+  console.log(`\x1b[1mDrift report\x1b[0m (last sweep: ${view.sweepAt ?? 'unknown'})`);
+  if (view.catalogStale) console.log('\x1b[33mCatalog is older than the design file: run pisound dsp import again.\x1b[0m');
+  for (const w of view.warnings) console.log(`\x1b[33m${w}\x1b[0m`);
+  console.log(`Confirmed: ${view.counts.confirmed}   Unconfirmed: ${view.counts.unconfirmed}   Differing: ${view.counts.differing} (notable: ${view.counts.notable})`);
+  if (view.unconfirmed.length > 0) {
+    console.log('\nNo answer from the DSP:');
+    for (const u of view.unconfirmed) console.log(`  ${u.key.padEnd(16)} ${u.label}`);
+  }
+  if (view.differing.length > 0) {
+    console.log('\nDiffers from design:');
+    for (const d of view.differing) {
+      const mark = d.notable ? '!' : ' ';
+      const unit = d.decoded.unit ? ` ${d.decoded.unit}` : '';
+      console.log(`${mark} ${d.key.padEnd(16)} ${d.label}: design ${String(d.decoded.design)}${unit}, live ${String(d.decoded.live)}${unit}`);
+    }
+  }
+}
+
 async function runDspCommand(args: string[]): Promise<void> {
   const sub = args[0];
 
@@ -490,6 +555,11 @@ async function runDspCommand(args: string[]): Promise<void> {
 
   if (sub === 'sweep') {
     await runDspSweep(args.slice(1));
+    return;
+  }
+
+  if (sub === 'drift') {
+    await runDspDrift(args.slice(1));
     return;
   }
 
@@ -756,7 +826,7 @@ async function runDspCommand(args: string[]): Promise<void> {
   }
 
   console.error(
-    `Usage: pisound dsp <import <design.device> [--out path] | points [--zone z] [--writable] | values | router | outputs | sakasti | video | set | router-set | sakasti-set | video-set | confirm | changes | gate [off|confirm] | watch-config [get|set ...] | sweep [--object x] [--all] [--wait]>`,
+    `Usage: pisound dsp <import <design.device> [--out path] | points [--zone z] [--writable] | values | router | outputs | sakasti | video | set | router-set | sakasti-set | video-set | confirm | changes | gate [off|confirm] | watch-config [get|set ...] | sweep [--object x] [--all] [--wait] | drift [--object x] [--json]>`,
   );
   process.exit(1);
 }
@@ -1175,6 +1245,8 @@ Usage:
                                            Replace the whole watch config from a JSON file
   pisound dsp sweep [--object <addr|name>] [--group g] [--all] [--wait]
                                            One-shot read of DSP values into the cache (subscribe, first value, unsubscribe)
+  pisound dsp drift [--object <addr>] [--json]
+                                           Last sweep against the design: unconfirmed points, live values that differ (read only)
 `);
 }
 
