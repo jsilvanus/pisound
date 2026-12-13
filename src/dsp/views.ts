@@ -16,6 +16,8 @@ import {
   type RouterOutput,
 } from './points.js';
 import type { DspSnapshotItem, DspValueCache } from './values.js';
+import { buildValuesFromCatalog } from './discovery/catalog-view.js';
+import type { EffectiveCatalog } from './discovery/labels.js';
 
 export const DSP_ZONES: readonly DspZone[] = ['pa', 'sakasti', 'stream', 'radio', 'input', 'meter'];
 
@@ -29,7 +31,9 @@ function mustPoint(id: string): DspPoint {
 }
 
 function decodedOrNull(cache: DspValueCache, id: string): number | boolean | null {
-  return cache.item(mustPoint(id))?.value ?? null;
+  // Built-in points never decode to a string (enum labels exist only in the generated catalog).
+  const v = cache.item(mustPoint(id))?.value;
+  return typeof v === 'string' ? null : (v ?? null);
 }
 
 function numberOrNull(cache: DspValueCache, id: string): number | null {
@@ -55,8 +59,16 @@ export function buildPointsView(filter: { zone?: DspZone | undefined; writable?:
   ).map((p) => ({ ...p }));
 }
 
-/** Every cached value, decoded by point kind. */
-export function buildValuesView(cache: DspValueCache, at: string = new Date().toISOString()): { values: DspSnapshotItem[]; at: string } {
+/**
+ * Every cached value, decoded by point kind. With the effective catalog, every catalog point with a
+ * value is listed (generated points included); without it, the built-in hand catalog.
+ */
+export function buildValuesView(
+  cache: DspValueCache,
+  catalog?: EffectiveCatalog,
+  at: string = new Date().toISOString(),
+): { values: DspSnapshotItem[]; at: string } {
+  if (catalog) return buildValuesFromCatalog(catalog, cache, at);
   return { values: cache.snapshot(), at };
 }
 

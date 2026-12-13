@@ -178,6 +178,10 @@ export function codecFor(cls: ParamClass, opts: ClassOptions & { valueStrings?: 
       // Unverified decimal scale (raw = value * 10000): display only.
       return { cls, decode: (raw) => unitOnly(raw / UNVERIFIED_DECIMAL_SCALE), encode: () => null };
     case 'bool':
+    case 'onoff':
+    case 'bypass':
+    case 'polarity':
+      // Boolean kinds (the hand catalog's onoff, bypass and polarity points decode the same way).
       return { cls, decode: (raw) => unitOnly(raw !== 0), encode: () => null };
     case 'enum':
       return {

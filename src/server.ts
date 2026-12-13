@@ -489,7 +489,32 @@ export function createServer(options: ServerOptions = {}): {
     return { points };
   });
 
-  app.get('/api/v1/dsp/values', async () => buildValuesView(manager.getDspCache()));
+  // 17d2. Catalog (B10): every point of the effective catalog, as a tree of objects, groups and points.
+  // Reads only. Lookups accept the raw key, the slug or an alias.
+  app.get<{ Querystring: { q?: string; visible?: string; object?: string } }>('/api/v1/dsp/catalog', async (req, reply) => {
+    const { q, visible, object } = req.query;
+    if (visible !== undefined && visible !== '1' && visible !== '0') {
+      return reply.status(400).send({ error: 'bad_visible', message: "visible must be '1' or '0'" });
+    }
+    let objectAddress: number | undefined;
+    if (object !== undefined) {
+      if (!/^\d+$/.test(object) || Number(object) > 0xffffff) {
+        return reply.status(400).send({ error: 'bad_object_address', message: 'object must be an integer 0..16777215' });
+      }
+      objectAddress = Number(object);
+    }
+    return manager.getDspCatalogTree({ q, visibleOnly: visible === '1', objectAddress });
+  });
+
+  app.get<{ Params: { id: string } }>('/api/v1/dsp/catalog/:id', async (req, reply) => {
+    const point = await manager.getDspCatalogPoint(req.params.id);
+    if (!point) {
+      return reply.status(404).send({ error: 'unknown_point', message: `unknown DSP point: ${req.params.id}` });
+    }
+    return point;
+  });
+
+  app.get('/api/v1/dsp/values', async () => buildValuesView(manager.getDspCache(), await manager.getEffectiveCatalog()));
 
   app.get('/api/v1/dsp/router', async () => buildRouterView(manager.getDspCache()));
 

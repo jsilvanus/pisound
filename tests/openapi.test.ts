@@ -7,6 +7,9 @@ import { createServer } from '../src/server.js';
 import { SoundManager } from '../src/manager.js';
 
 const OPENAPI_FILE = resolve(dirname(fileURLToPath(import.meta.url)), '..', 'docs', 'openapi.json');
+const OPENAPI_YAML_FILE = resolve(dirname(fileURLToPath(import.meta.url)), '..', 'openapi.yaml');
+/** DSP read, watch, sweep, drift and catalog routes: the ones openapi.yaml must document (B10). */
+const YAML_DSP_PREFIXES = ['/api/v1/dsp/watch', '/api/v1/dsp/sweep', '/api/v1/dsp/drift', '/api/v1/dsp/catalog', '/api/v1/dsp/values'];
 const HTTP_METHODS = ['get', 'post', 'put', 'delete', 'patch'];
 const KNOWN_TAGS = new Set(['core', 'mics', 'mixes', 'presets', 'dsp-read', 'dsp-write', 'dsp-watch', 'dsp-sweep']);
 
@@ -92,6 +95,61 @@ test('openapi: operations use known tags, unique operationIds and declare respon
       }
     }
     assert.ok(ids.size >= 41);
+  } finally {
+    await stop();
+  }
+});
+
+/**
+ * Operations in openapi.yaml, as "METHOD /path" -> operationId. Reads the file's fixed layout (paths
+ * at two spaces, methods at four, operationId at six) instead of a YAML parser: no new dependency.
+ */
+function yamlOperations(text: string): Map<string, string> {
+  const ops = new Map<string, string>();
+  let path: string | undefined;
+  let method: string | undefined;
+  for (const line of text.split('\n')) {
+    const pathMatch = /^ {2}(\/\S*):\s*$/.exec(line);
+    if (pathMatch) {
+      path = pathMatch[1];
+      method = undefined;
+      continue;
+    }
+    const methodMatch = /^ {4}(get|post|put|patch|delete):\s*$/.exec(line);
+    if (methodMatch && path) {
+      method = `${methodMatch[1]!.toUpperCase()} ${path}`;
+      continue;
+    }
+    const idMatch = /^ {6}operationId:\s*(\S+)\s*$/.exec(line);
+    if (idMatch && method) {
+      ops.set(method, idMatch[1]!);
+      method = undefined;
+    }
+  }
+  return ops;
+}
+
+test('openapi.yaml: watch, sweep, drift, catalog and values routes are documented with the same operationIds as the JSON', async () => {
+  const manager = new SoundManager({ mode: 'simulation', enableAutoPiLoop: false });
+  const { app, routes, stop } = createServer({ manager, enableTelemetry: false });
+  try {
+    const doc = (await app.inject({ method: 'GET', url: '/api/v1/openapi.json' })).json() as Doc & {
+      paths: Record<string, Record<string, { operationId: string }>>;
+    };
+    const yaml = yamlOperations(readFileSync(OPENAPI_YAML_FILE, 'utf8'));
+    const scoped = routes
+      .map((r) => `${r.method} ${toOpenApiPath(r.path)}`)
+      .filter((op) => YAML_DSP_PREFIXES.some((prefix) => op.split(' ')[1]!.startsWith(prefix)));
+    assert.equal(scoped.length, 9, 'watch (3), sweep (2), drift (1), catalog (2) and values (1) routes');
+
+    const missing = scoped.filter((op) => !yaml.has(op));
+    assert.deepEqual(missing, [], 'routes missing from openapi.yaml');
+
+    const mismatched = scoped.filter((op) => {
+      const [method, path] = [op.split(' ')[0]!.toLowerCase(), op.split(' ')[1]!];
+      return doc.paths[path]?.[method]?.operationId !== yaml.get(op);
+    });
+    assert.deepEqual(mismatched, [], 'operationIds differ between openapi.yaml and docs/openapi.json');
   } finally {
     await stop();
   }
