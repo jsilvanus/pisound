@@ -51,6 +51,13 @@ import {
   readSubscriptionTiming,
   WATCHDOG_TICK_MS,
 } from './dsp/discovery/subscriptions.js';
+import {
+  METER_LEASE_SWEEP_MS,
+  MeterLeases,
+  readMeterLeaseDefaultMs,
+  type MeterLeaseStatus,
+  type MeterLeaseView,
+} from './dsp/discovery/meter-leases.js';
 import { SweepRunner, SweepWaiter, readSweepMax, type SweepIo, type SweepJob } from './dsp/discovery/sweep.js';
 import { buildDriftReport, sha256OfFile, type DriftReport } from './dsp/discovery/drift.js';
 import {
@@ -165,6 +172,8 @@ export class SoundManager extends EventEmitter {
   private readonly watchWarnings: string[];
   private readonly subscriptions: SubscriptionManager;
   private readonly subscriptionWatchdog: NodeJS.Timeout;
+  private readonly meterLeases: MeterLeases;
+  private readonly meterLeaseSweep: NodeJS.Timeout;
   private readonly sweepWaiter = new SweepWaiter();
   private readonly sweeps: SweepRunner;
   private readonly injectedCatalog: EffectiveCatalog | undefined;
@@ -260,6 +269,15 @@ export class SoundManager extends EventEmitter {
     });
     this.subscriptionWatchdog = setInterval(() => this.subscriptions.checkStale(), WATCHDOG_TICK_MS);
     this.subscriptionWatchdog.unref();
+    // Meter leases (B16): a lease is one meter watcher. The sweep releases leases that were not renewed,
+    // so meters go off within their ttl even when the client has vanished.
+    this.meterLeases = new MeterLeases({
+      acquire: () => this.subscriptions.acquireMeters(),
+      release: () => this.subscriptions.releaseMeters(),
+      defaultTtlMs: readMeterLeaseDefaultMs(),
+    });
+    this.meterLeaseSweep = setInterval(() => this.meterLeases.sweep(), METER_LEASE_SWEEP_MS);
+    this.meterLeaseSweep.unref();
 
     const sweepIo: SweepIo = {
       send: (packet) => this.soundweb.send(packet),
@@ -1302,6 +1320,7 @@ export class SoundManager extends EventEmitter {
       this.autoPiTimer = null;
     }
     clearInterval(this.subscriptionWatchdog);
+    clearInterval(this.meterLeaseSweep);
     this.soundweb.destroy();
     this.removeAllListeners();
   }
@@ -1530,14 +1549,25 @@ export class SoundManager extends EventEmitter {
     });
   }
 
-  /** An SSE client attached: meter points are subscribed while at least one client is attached. */
-  public acquireMeters(): void {
-    this.subscriptions.acquireMeters();
+  /**
+   * Meter lease (B16): creates one, or renews it when leaseId is given. Meter points are subscribed
+   * while at least one live lease exists. Refused with MeterLeaseError when the cap is reached.
+   */
+  public createMeterLease(ttlMs?: unknown): MeterLeaseView {
+    return this.meterLeases.create(ttlMs);
   }
 
-  /** An SSE client detached. Releases beyond the attached count are ignored. */
-  public releaseMeters(): void {
-    this.subscriptions.releaseMeters();
+  public renewMeterLease(leaseId: string, ttlMs?: unknown): MeterLeaseView {
+    return this.meterLeases.renew(leaseId, ttlMs);
+  }
+
+  public releaseMeterLease(leaseId: string): void {
+    this.meterLeases.delete(leaseId);
+  }
+
+  /** Read-only lease status: live count, bounds and the soonest expiry. */
+  public getMeterLeaseStatus(): MeterLeaseStatus {
+    return this.meterLeases.status();
   }
 
   private handleIncomingLondonDi(body: Buffer): void {

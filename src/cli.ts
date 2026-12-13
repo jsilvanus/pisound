@@ -641,10 +641,105 @@ async function runDspDump(args: string[]): Promise<void> {
   console.log(`\nConfirmed ${job.confirmed} of ${points.length}   No answer: ${job.unconfirmed.length}`);
 }
 
+interface MeterLeaseView {
+  leaseId: string;
+  expiresAt: string;
+  ttlMs: number;
+}
+
+interface MeterLeaseStatusView {
+  active: number;
+  max: number;
+  defaultTtlMs: number;
+  minTtlMs: number;
+  maxTtlMs: number;
+  soonestExpiresAt: string | null;
+}
+
+interface MeterLeaseHold {
+  stop: () => Promise<void>;
+}
+
+const METER_LEASE_URL = `${API_BASE}/api/v1/dsp/meters/lease`;
+
+/** POST to the lease route. Undefined when the service refuses or cannot be reached. */
+async function postMeterLease(body: { leaseId?: string }): Promise<MeterLeaseView | undefined> {
+  try {
+    const res = await fetch(METER_LEASE_URL, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(body),
+    });
+    return res.ok ? ((await res.json()) as MeterLeaseView) : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Takes a meter lease and renews it a third of its ttl before it lapses, until stop() releases it.
+ * A renewal that fails (the lease lapsed, the service restarted) takes a new lease. Undefined when the
+ * first lease cannot be taken.
+ */
+async function holdMeterLease(): Promise<MeterLeaseHold | undefined> {
+  const first = await postMeterLease({});
+  if (!first) return undefined;
+  let leaseId = first.leaseId;
+  let stopped = false;
+  let timer: NodeJS.Timeout | undefined;
+  const renew = async (): Promise<void> => {
+    timer = undefined;
+    if (stopped) return;
+    const next = (await postMeterLease({ leaseId })) ?? (await postMeterLease({}));
+    if (stopped) return;
+    if (next) leaseId = next.leaseId;
+    timer = setTimeout(() => void renew(), next ? Math.max(1000, Math.floor(next.ttlMs / 3)) : 1000);
+  };
+  timer = setTimeout(() => void renew(), Math.max(1000, Math.floor(first.ttlMs / 3)));
+  return {
+    stop: async () => {
+      stopped = true;
+      if (timer) clearTimeout(timer);
+      await fetch(`${METER_LEASE_URL}/${encodeURIComponent(leaseId)}`, { method: 'DELETE' }).catch(() => undefined);
+    },
+  };
+}
+
+/**
+ * `pisound dsp meters [status]`: holds a meter lease, renewed until Ctrl-C releases it, so the service
+ * keeps the meter points subscribed while this command runs. `status` prints the lease status only
+ * (GET /api/v1/dsp/meters/lease).
+ */
+async function runDspMeters(args: string[]): Promise<void> {
+  const usage = 'Usage: pisound dsp meters [status]';
+  if (args.length === 1 && args[0] === 'status') {
+    const s = await fetchJson<MeterLeaseStatusView>('/api/v1/dsp/meters/lease');
+    console.log(`Meter leases: ${s.active} of ${s.max} live`);
+    console.log(`Soonest expiry: ${s.soonestExpiresAt ?? 'none'}`);
+    console.log(`Default ttl ${s.defaultTtlMs} ms (allowed ${s.minTtlMs}-${s.maxTtlMs} ms)`);
+    return;
+  }
+  if (args.length > 0) {
+    console.error(usage);
+    process.exit(1);
+  }
+  const hold = await holdMeterLease();
+  if (!hold) {
+    console.error('\x1b[31mCould not take a meter lease\x1b[0m: the service is unreachable or 8 leases are already live.');
+    process.exit(1);
+  }
+  console.log('Meter lease held: the meter points stay subscribed while this runs. Ctrl-C releases the lease.');
+  const quit = (): void => {
+    void hold.stop().then(() => process.exit(0));
+  };
+  process.on('SIGINT', quit);
+  process.on('SIGTERM', quit);
+}
+
 /**
  * `pisound dsp watch [search] [--meters]`: a live table of the matching points, redrawn in place as
- * the SSE stream (GET /api/v1/events, dsp_value) delivers values. Ctrl-C exits cleanly. Being an SSE
- * client is what keeps meter points subscribed on the service; --meters only shows them in the table.
+ * the SSE stream (GET /api/v1/events, dsp_value) delivers values. Ctrl-C exits cleanly. The stream
+ * itself does not subscribe meters; --meters takes a meter lease for the duration of the watch.
  */
 async function runDspWatch(args: string[]): Promise<void> {
   const usage = 'Usage: pisound dsp watch [search words] [--meters]';
@@ -664,6 +759,7 @@ async function runDspWatch(args: string[]): Promise<void> {
 
   const controller = new AbortController();
   let timer: NodeJS.Timeout | undefined;
+  let meterLease: MeterLeaseHold | undefined;
   const draw = (): void => {
     timer = undefined;
     const lines = table.render(header).map((line) => line + ANSI.eraseLine);
@@ -676,7 +772,10 @@ async function runDspWatch(args: string[]): Promise<void> {
     if (timer) clearTimeout(timer);
     controller.abort();
     process.stdout.write(`${ANSI.showCursor}\n${note ?? ''}`);
-    process.exit(code);
+    const exit = (): void => process.exit(code);
+    // The meter lease is released before the process exits (it would lapse on its own within its ttl).
+    if (meterLease) void meterLease.stop().then(exit, exit);
+    else exit();
   };
   process.on('SIGINT', () => quit(0));
   process.on('SIGTERM', () => quit(0));
@@ -692,6 +791,13 @@ async function runDspWatch(args: string[]): Promise<void> {
   if (!res.ok || !res.body) {
     quit(1, `Event stream refused: HTTP ${res.status}\n`);
     return;
+  }
+  if (meters) {
+    meterLease = await holdMeterLease();
+    if (!meterLease) {
+      quit(1, 'Could not take a meter lease: the service is unreachable or 8 leases are already live.\n');
+      return;
+    }
   }
   // Subscribe first, then read the current values: a value that arrives in between is kept by lastSeenAt.
   for (const v of (await fetchJson<{ values: ValueItem[] }>('/api/v1/dsp/values')).values) table.apply(v);
@@ -740,6 +846,11 @@ async function runDspCommand(args: string[]): Promise<void> {
 
   if (sub === 'watch') {
     await runDspWatch(args.slice(1));
+    return;
+  }
+
+  if (sub === 'meters') {
+    await runDspMeters(args.slice(1));
     return;
   }
 
@@ -1447,7 +1558,8 @@ Usage:
   pisound dsp catalog [search]             The DSP catalog as objects, groups and points (search over label, slug, name, channel and alias)
   pisound dsp read <id|object>             Sweep one point or object, then print the values (stale flag)
   pisound dsp dump [--json]                Sweep the whole catalog and print every point (--json: the values)
-  pisound dsp watch [search] [--meters]    Live table of values, updated from the event stream (Ctrl-C to quit)
+  pisound dsp watch [search] [--meters]    Live table of values, updated from the event stream (Ctrl-C to quit). --meters holds a meter lease
+  pisound dsp meters [status]              Hold a meter lease until Ctrl-C (meters stay subscribed); status shows the leases (read only)
   pisound dsp sweep [--object <addr|name>] [--group g] [--all] [--wait]
                                            One-shot read of DSP values into the cache (subscribe, first value, unsubscribe)
   pisound dsp drift [--object <addr>] [--json]

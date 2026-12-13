@@ -122,7 +122,8 @@ See full contract in [`CONTRACT.md`](CONTRACT.md).
 - `POST /api/v1/mics/:id/volume`: `{ "volumePercent": 0..100 }`
 - `POST /api/v1/groups/:group/mute-all`: Bulk mute (`handheld`, `madonna`, `wireless`, `all`).
 - `POST /api/v1/presets/:preset`: Recall preset (`normal`, `mixer`, `open`, `mute`, or ID).
-- `GET /api/v1/events`: Server-Sent Events stream for live status updates to browser UIs.
+- `GET /api/v1/events`: Server-Sent Events stream for live status updates to browser UIs. The stream does not subscribe meter points.
+- `POST /api/v1/dsp/meters/lease` `{ "ttlMs?" }` creates a meter lease (201 `{leaseId, expiresAt, ttlMs}`); `POST` with `{ "leaseId" }` renews it; `DELETE /api/v1/dsp/meters/lease/:leaseId` releases it; `GET /api/v1/dsp/meters/lease` shows the live count and soonest expiry. Meters are subscribed while a lease is live (CLI `pisound dsp meters`).
 - `GET /api/v1/openapi.json`: OpenAPI 3.1 document for every route (`docs/openapi.json`).
 
 ---
@@ -137,8 +138,9 @@ Environment variables:
 |---|---|---|
 | `PISOUND_DSP_WRITE` | `off` | Hard layer of the write gate. `off` refuses every proposal (403 `dsp_write_disabled`). `confirm` allows the soft layer to open the gate. Any other value counts as `off`. |
 | `PISOUND_DSP_READ` | `1` | `0` disables the read-only subscriptions (and sweeps, 409 `read_disabled`). |
-| `PISOUND_DSP_METERS` | off | Legacy switch: `1` subscribes to the meter points all the time. Normally meters are subscribed only while an SSE client is connected (see below). |
+| `PISOUND_DSP_METERS` | off | Legacy switch: `1` subscribes to the meter points all the time. Normally meters are subscribed only while a meter lease is live (see below). |
 | `PISOUND_DSP_METER_MS` | `500` | Meter subscription rate in milliseconds. |
+| `PISOUND_DSP_METER_LEASE_MS` | `30000` | Default meter lease time in milliseconds, clamped to 5000..120000. A lease not renewed within it expires and releases the meters (the sweep runs every second). Max 8 live leases (409 `too_many_leases`). |
 | `PISOUND_DSP_DESIGN_PATH` | unset | The Audio Architect `.device` export (private, never committed). Used only to report catalog staleness in `GET /api/v1/dsp/drift` (SHA-256 against the catalog). |
 | `PISOUND_DSP_CATALOG_PATH` | unset | Generated catalog JSON, written by `pisound dsp import`. Unset: the built-in hand catalog (`docs/dsp-points.md`) is the fallback. A missing file falls back with a warning; a broken file stops the load. |
 | `PISOUND_DSP_LABELS_PATH` | unset | Label layer JSON (labels, zones, aliases, groups, editable), kept in the venue's private repo. Unset: nothing is labelled, so every point is zone `pa` and not editable. |

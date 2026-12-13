@@ -54,7 +54,7 @@ Entries target a point, a whole object, or an object group (for example one chan
 
 - The subscription manager sends only SUBSCRIBE and UNSUBSCRIBE packets (0x89, 0x8A, 0x8E, 0x8F). Tests assert this on the mock socket. Nothing else is sent from discovery code.
 - A non-meter point silent for `PISOUND_DSP_STALE_MS` (default 30 s) is resubscribed and marked `stale` in every value view. After a reconnect everything wanted is subscribed again.
-- Meters are subscribed only while an SSE client is connected. Each open `/api/v1/events` stream holds one reference. **Caveat: any SSE client keeps the meter subscriptions on, including a browser tab left open (picontrol) or a `pisound dsp watch --meters` session. Close the tab or the stream to release them.** `PISOUND_DSP_METERS=1` forces meters on regardless of clients.
+- Meters are subscribed only while a meter lease is live. `POST /api/v1/dsp/meters/lease` creates a lease (one meter watcher), `POST` with its `leaseId` renews it, and `DELETE /api/v1/dsp/meters/lease/:leaseId` releases it. An open `/api/v1/events` stream takes no lease, so a browser tab or picontrol left connected no longer keeps the meters on. A lease that is not renewed within its ttl (default `PISOUND_DSP_METER_LEASE_MS` 30 s, clamped to 5..120 s) expires and releases its meters, so they go off within the ttl even if the client has vanished. At most 8 live leases. `GET /api/v1/dsp/meters/lease` is read only. CLI: `pisound dsp meters` holds a lease until Ctrl-C, `pisound dsp meters status` shows the leases, and `pisound dsp watch --meters` holds one while it runs. `PISOUND_DSP_METERS=1` forces meters on regardless of leases.
 
 ## Sweep and drift
 
