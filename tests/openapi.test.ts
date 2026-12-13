@@ -1,13 +1,14 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createServer } from '../src/server.js';
 import { SoundManager } from '../src/manager.js';
 
 const OPENAPI_FILE = resolve(dirname(fileURLToPath(import.meta.url)), '..', 'docs', 'openapi.json');
-const OPENAPI_YAML_FILE = resolve(dirname(fileURLToPath(import.meta.url)), '..', 'openapi.yaml');
+const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
+const OPENAPI_YAML_FILE = resolve(REPO_ROOT, 'openapi.yaml');
 /** DSP read, watch, sweep, drift and catalog routes: the ones openapi.yaml must document (B10). */
 const YAML_DSP_PREFIXES = ['/api/v1/dsp/watch', '/api/v1/dsp/sweep', '/api/v1/dsp/drift', '/api/v1/dsp/catalog', '/api/v1/dsp/values'];
 const HTTP_METHODS = ['get', 'post', 'put', 'delete', 'patch'];
@@ -153,4 +154,38 @@ test('openapi.yaml: watch, sweep, drift, catalog and values routes are documente
   } finally {
     await stop();
   }
+});
+
+/** The three proposal routes that set DSP values through the write gate (POST, 202). */
+const SET_ROUTES: Array<[string, string]> = [
+  ['POST /api/v1/dsp/sakasti', 'proposeSakasti'],
+  ['POST /api/v1/dsp/router/{in}/{out}', 'proposeRouterCrosspoint'],
+  ['POST /api/v1/dsp/inputs/video', 'proposeVideoInputs'],
+];
+
+test('openapi.yaml: the POST set routes (sakasti, router crosspoint, video inputs) are documented with the JSON operationIds', async () => {
+  const manager = new SoundManager({ mode: 'simulation', enableAutoPiLoop: false });
+  const { app, routes, stop } = createServer({ manager, enableTelemetry: false });
+  try {
+    const doc = (await app.inject({ method: 'GET', url: '/api/v1/openapi.json' })).json() as Doc & {
+      paths: Record<string, Record<string, { operationId: string }>>;
+    };
+    const yaml = yamlOperations(readFileSync(OPENAPI_YAML_FILE, 'utf8'));
+    const registered = new Set(routes.map((r) => `${r.method} ${toOpenApiPath(r.path)}`));
+    for (const [op, operationId] of SET_ROUTES) {
+      assert.ok(registered.has(op), `${op} is not a registered route`);
+      assert.equal(yaml.get(op), operationId, `${op} missing or wrong operationId in openapi.yaml`);
+      const [method, path] = [op.split(' ')[0]!.toLowerCase(), op.split(' ')[1]!];
+      assert.equal(doc.paths[path]?.[method]?.operationId, operationId, `${op} operationId differs in docs/openapi.json`);
+    }
+  } finally {
+    await stop();
+  }
+});
+
+test('openapi: the root openapi.yaml is the only copy (no openapi/ directory, not in the package files list)', () => {
+  assert.equal(existsSync(resolve(REPO_ROOT, 'openapi', 'openapi.yaml')), false, 'stale openapi/openapi.yaml is back');
+  const pkg = JSON.parse(readFileSync(resolve(REPO_ROOT, 'package.json'), 'utf8')) as { files: string[] };
+  assert.ok(pkg.files.includes('openapi.yaml'), 'package.json files must ship openapi.yaml');
+  assert.ok(!pkg.files.includes('openapi'), 'package.json files must not list the removed openapi/ directory');
 });
