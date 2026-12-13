@@ -51,6 +51,18 @@ const SUBSCRIPTION_TYPES: ReadonlySet<number> = new Set([
   MSG_UNSUBSCRIBE_PERCENT,
 ]);
 
+/**
+ * The transmit guard shared with the one-shot sweep (B8). Returns the packet when it is a
+ * SUBSCRIBE / UNSUBSCRIBE; throws for any other message type (a programming error).
+ */
+export function assertSubscriptionPacket(packet: Buffer): Buffer {
+  const body = decodePacket(packet);
+  if (!body || !SUBSCRIPTION_TYPES.has(body[0]!)) {
+    throw new Error(`subscription manager refuses to send message type 0x${body ? body[0]!.toString(16) : '??'}`);
+  }
+  return packet;
+}
+
 export type SubscriptionChannel = 'state' | 'percent';
 const CHANNELS: readonly SubscriptionChannel[] = ['state', 'percent'];
 
@@ -429,10 +441,6 @@ export class SubscriptionManager {
 
   /** The only way a packet leaves this module. Refuses any message type but the four subscription ones. */
   private transmit(packet: Buffer): boolean {
-    const body = decodePacket(packet);
-    if (!body || !SUBSCRIPTION_TYPES.has(body[0]!)) {
-      throw new Error(`subscription manager refuses to send message type 0x${body ? body[0]!.toString(16) : '??'}`);
-    }
-    return this.send(packet);
+    return this.send(assertSubscriptionPacket(packet));
   }
 }

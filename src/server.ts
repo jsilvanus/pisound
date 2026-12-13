@@ -6,6 +6,7 @@ import { ManagerInputError, SoundManager } from './manager.js';
 import { DspGateError, type ChangeItem, type DspGateErrorCode, type DspProposal } from './dsp/gate.js';
 import { AgcGateError } from './dsp/agc-gate.js';
 import { WatchError, type WatchErrorCode } from './dsp/discovery/watch.js';
+import { SweepError } from './dsp/discovery/sweep.js';
 import type { DspZone } from './dsp/points.js';
 import {
   DspSetError,
@@ -101,6 +102,14 @@ function replyWatchError(reply: FastifyReply, err: unknown) {
   }
   const message = err instanceof Error ? err.message : String(err);
   return reply.status(500).send({ error: 'watch_failed', message });
+}
+
+function replySweepError(reply: FastifyReply, err: unknown) {
+  if (err instanceof SweepError) {
+    return reply.status(err.status).send({ error: err.code, message: err.message, ...(err.details ?? {}) });
+  }
+  const message = err instanceof Error ? err.message : String(err);
+  return reply.status(500).send({ error: 'sweep_failed', message });
 }
 
 function replyGateError(reply: FastifyReply, err: unknown) {
@@ -519,6 +528,23 @@ export function createServer(options: ServerOptions = {}): {
     } catch (err: unknown) {
       return replyWatchError(reply, err);
     }
+  });
+
+  // 17f. One-shot sweep read (B8). Subscribes a batch, takes the first value of each point, unsubscribes.
+  // Sends SUBSCRIBE / UNSUBSCRIBE only. POST answers 202 with the job id; GET polls the job.
+  app.post<{ Body: unknown }>('/api/v1/dsp/sweep', async (req, reply) => {
+    try {
+      const { id } = await manager.startDspSweep(req.body);
+      return reply.status(202).send({ id });
+    } catch (err: unknown) {
+      return replySweepError(reply, err);
+    }
+  });
+
+  app.get<{ Params: { id: string } }>('/api/v1/dsp/sweep/:id', async (req, reply) => {
+    const job = manager.getDspSweep(req.params.id);
+    if (!job) return reply.status(404).send({ error: 'unknown_sweep', message: `no sweep ${req.params.id}` });
+    return job;
   });
 
   // 18. Multi-mix management: List all configured mixes and master levels

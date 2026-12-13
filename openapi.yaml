@@ -34,6 +34,8 @@ tags:
     description: DSP change gate, proposals and confirmation
   - name: DSP Watch
     description: Watch config (visible, subscribe, rate, editable per point). Stores configuration only; changing editable needs X-Pisound-Role admin
+  - name: DSP Sweep
+    description: One-shot sweep read. Sends SUBSCRIBE and UNSUBSCRIBE only, batch by batch, and fills the value cache (source sweep). One sweep at a time.
 
 paths:
   /health:
@@ -1160,6 +1162,79 @@ paths:
           description: Connected to event stream
           content:
             text/event-stream: {}
+
+  /api/v1/dsp/sweep:
+    post:
+      tags: [DSP Sweep]
+      summary: Start a one-shot sweep read
+      operationId: startDspSweep
+      description: Selects points by object (address or name, with optional group), by group alone, by explicit point ids, or all (must be true). Answers 202 with the job id and runs in the background, batch by batch (50 points, first value within 1.5 s, then unsubscribe). Points the subscription manager holds are read from the cache and not touched. Values land in the cache with source sweep. One sweep at a time; a larger selection than PISOUND_DSP_SWEEP_MAX (default 5000) is refused with 400 sweep_too_large.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                object: {oneOf: [{type: integer, minimum: 0}, {type: string, minLength: 1}]}
+                group: {type: string, minLength: 1}
+                points: {type: array, minItems: 1, items: {type: string}}
+                all: {type: boolean, enum: [true]}
+      responses:
+        "202":
+          description: Sweep accepted
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [id]
+                properties:
+                  id: {type: string}
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "404":
+          description: unknown_object, unknown_group or unknown_point
+        "409":
+          description: sweep_in_progress (running id in the body) or read_disabled
+
+  /api/v1/dsp/sweep/{id}:
+    get:
+      tags: [DSP Sweep]
+      summary: Sweep job state and result
+      operationId: getDspSweep
+      description: state is running, done or failed. confirmed counts the points that gave a value; unconfirmed lists the raw keys that did not. The last 5 jobs are kept.
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: {type: string}
+      responses:
+        "200":
+          description: Job
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [id, state, progress, confirmed, unconfirmed]
+                properties:
+                  id: {type: string}
+                  state: {type: string, enum: [running, done, failed]}
+                  progress:
+                    type: object
+                    properties:
+                      done: {type: integer}
+                      total: {type: integer}
+                  confirmed: {type: integer}
+                  unconfirmed: {type: array, items: {type: string}}
+                  skipped:
+                    type: object
+                    properties:
+                      managed: {type: integer}
+                      notSubscribable: {type: integer}
+                  error: {type: string}
+        "404":
+          description: "unknown_sweep: no such job, or pruned"
 
   /api/v1/dsp/watch:
     get:
