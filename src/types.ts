@@ -322,6 +322,8 @@ export interface MicChannelConfig {
   objectId?: number[] | undefined; // 3-byte Object ID (e.g. WL Mixer [0,1,0x4d], Mic Mixer [0,1,4])
   gainParamId?: number | undefined; // Harman parameter ID for gain (svID = k * 100)
   muteParamId?: number | undefined; // Harman parameter ID for mute (svID = k * 100 + 1)
+  /** Raw key (`o<objectAddress>.p<paramId>`) of a catalog gain or mute point. Absent: gainParamId/muteParamId as before. */
+  pointKey?: string | undefined;
 }
 
 export interface MicChannelState extends MicChannelConfig {

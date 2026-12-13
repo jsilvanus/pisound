@@ -1,9 +1,25 @@
 import type { MicChannelConfig } from './types.js';
+import type { EffectiveCatalog, EffectivePoint } from './dsp/discovery/labels.js';
 
 // Physical BSS Soundweb London Object IDs in Keskuskirkko BLU-100 (Node 1)
 const OBJ_WL_MIXER = [0x00, 0x01, 0x4d]; // Obj 333 (12ch Wireless Automixer)
 const OBJ_MIC_MIXER = [0x00, 0x01, 0x04]; // Obj 260 (Sanctuary Fixed Speech Mic Automixer)
 const OBJ_PATCH_MICS = [0x00, 0x01, 0x65]; // Obj 357 (Pulpit Floor Drops 1-8)
+
+/**
+ * The catalog point a mic channel is wired to through `pointKey`, or undefined when the channel has
+ * no pointKey, no catalog is loaded, or the key is not in the catalog. Only an exact raw key
+ * (`o<objectAddress>.p<paramId>`) matches. Callers fall back to gainParamId/muteParamId when this is
+ * undefined, so a channel without pointKey behaves exactly as before.
+ */
+export function resolveChannelPoint(
+  ch: MicChannelConfig,
+  catalog: Pick<EffectiveCatalog, 'find'> | null | undefined,
+): EffectivePoint | undefined {
+  if (ch.pointKey === undefined || catalog == null) return undefined;
+  const point = catalog.find(ch.pointKey);
+  return point !== undefined && point.key === ch.pointKey ? point : undefined;
+}
 
 /**
  * Riihimäen Keskuskirkko audio input channel inventory with calibrated hardware mappings.
