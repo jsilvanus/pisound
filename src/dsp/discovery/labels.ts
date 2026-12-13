@@ -61,6 +61,8 @@ export interface BasePoint {
   objectName: string;
   paramId: number;
   group: string;
+  /** Dock-derived channel name (Channel n groups only). Used by catalog search. */
+  channelName?: string;
   name: string;
   /** Label used when no label layer entry is given. */
   defaultLabel: string;
@@ -88,6 +90,8 @@ export interface EffectivePoint {
   objectLabel: string | null;
   paramId: number;
   group: string;
+  /** Dock-derived channel name (Channel n groups only). */
+  channelName?: string;
   name: string;
   kind: DiscoveryKind;
   unit: string | null;
@@ -264,6 +268,7 @@ export function basePointsFromGenerated(catalog: GeneratedCatalog): BasePoint[] 
       group: p.group,
       name: p.name,
       defaultLabel: defaultLabelFor(p),
+      ...(p.channelName !== undefined ? { channelName: p.channelName } : {}),
       kind: p.kind,
       unit: p.unit,
       min: p.min,
@@ -325,6 +330,7 @@ export function buildEffectiveCatalog(
       objectLabel: ol.label ?? null,
       paramId: b.paramId,
       group: b.group,
+      ...(b.channelName !== undefined ? { channelName: b.channelName } : {}),
       name: b.name,
       kind: b.kind,
       unit: b.unit,

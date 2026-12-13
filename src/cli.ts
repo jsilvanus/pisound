@@ -25,6 +25,17 @@ import type {
 import { importDesignXml } from './dsp/discovery/design-import.js';
 import { buildCatalog, saveCatalog } from './dsp/discovery/catalog.js';
 import type { WatchPointSetting, WatchView } from './dsp/discovery/watch.js';
+import type { CatalogPointView, CatalogTreeView } from './dsp/discovery/catalog-view.js';
+import {
+  ANSI,
+  LiveTable,
+  SseParser,
+  flattenTree,
+  formatCatalog,
+  formatDumpTable,
+  formatReadTable,
+  type ValueItem,
+} from './dsp/cli-format.js';
 
 const API_BASE = process.env.PISOUND_API_URL || 'http://127.0.0.1:3105';
 
@@ -417,6 +428,22 @@ interface SweepJobView {
   error?: string;
 }
 
+/** Polls a sweep job until it is done (progress on stderr). Exits with the service's error when it failed. */
+async function waitForSweepJob(id: string): Promise<SweepJobView> {
+  let job: SweepJobView;
+  do {
+    await new Promise((resolve) => setTimeout(resolve, 500));
+    job = await fetchJson<SweepJobView>(`/api/v1/dsp/sweep/${id}`);
+    process.stderr.write(`\r${job.progress.done}/${job.progress.total} points`);
+  } while (job.state === 'running');
+  process.stderr.write('\n');
+  if (job.state === 'failed') {
+    console.error(`\x1b[31mSweep failed:\x1b[0m ${job.error ?? 'unknown error'}`);
+    process.exit(1);
+  }
+  return job;
+}
+
 /**
  * `pisound dsp sweep [--object X | --group G | --all] [--wait]`: one-shot read of the DSP values
  * (subscribe, first value, unsubscribe; the values land in the cache). Without --wait it prints the
@@ -459,18 +486,7 @@ async function runDspSweep(args: string[]): Promise<void> {
   console.log(`Sweep ${started.id} started`);
   if (!wait) return;
 
-  let job: SweepJobView;
-  do {
-    await new Promise((resolve) => setTimeout(resolve, 500));
-    job = await fetchJson<SweepJobView>(`/api/v1/dsp/sweep/${started.id}`);
-    process.stderr.write(`\r${job.progress.done}/${job.progress.total} points`);
-  } while (job.state === 'running');
-  process.stderr.write('\n');
-
-  if (job.state === 'failed') {
-    console.error(`\x1b[31mSweep failed:\x1b[0m ${job.error ?? 'unknown error'}`);
-    process.exit(1);
-  }
+  const job = await waitForSweepJob(started.id);
   console.log(`Confirmed: ${job.confirmed}   Unconfirmed: ${job.unconfirmed.length}   Skipped (held by subscriptions): ${job.skipped.managed}   Not subscribable: ${job.skipped.notSubscribable}`);
   for (const key of job.unconfirmed) console.log(`  no answer: ${key}`);
 }
@@ -540,8 +556,192 @@ async function runDspDrift(args: string[]): Promise<void> {
   }
 }
 
+/** The catalog tree, optionally searched (GET /api/v1/dsp/catalog?q=). */
+async function fetchCatalog(search?: string): Promise<CatalogTreeView> {
+  const params = new URLSearchParams();
+  if (search) params.set('q', search);
+  const query = params.toString() ? `?${params.toString()}` : '';
+  return fetchJson<CatalogTreeView>(`/api/v1/dsp/catalog${query}`);
+}
+
+/** Cached values by raw key. */
+async function fetchValuesByKey(): Promise<Map<string, ValueItem>> {
+  const res = await fetchJson<{ values: ValueItem[] }>('/api/v1/dsp/values');
+  return new Map(res.values.map((v) => [v.key, v] as const));
+}
+
+/** `pisound dsp catalog [search]`: the catalog as a tree. Read only. */
+async function runDspCatalog(args: string[]): Promise<void> {
+  if (args.some((a) => a.startsWith('--'))) {
+    console.error('Usage: pisound dsp catalog [search words]');
+    process.exit(1);
+  }
+  const search = args.join(' ').trim() || undefined;
+  for (const line of formatCatalog(await fetchCatalog(search))) console.log(line);
+  console.log();
+}
+
+/**
+ * `pisound dsp read <id|object>`: sweeps one point (id: raw key, slug or alias) or one object (address
+ * or name), waits for the sweep, then prints the values with their stale flag.
+ */
+async function runDspRead(args: string[]): Promise<void> {
+  const usage = 'Usage: pisound dsp read <point id | object address or name>';
+  if (args.length !== 1 || args[0]!.startsWith('--')) {
+    console.error(usage);
+    process.exit(1);
+  }
+  const target = args[0]!;
+  const tree = await fetchCatalog();
+  const all = flattenTree(tree);
+  const point = all.find((p) => p.key === target || p.id === target || p.slug === target || p.aliases.includes(target));
+  let body: Record<string, unknown>;
+  let points: CatalogPointView[];
+  if (point) {
+    body = { points: [point.key] };
+    points = [point];
+  } else {
+    const lower = target.toLowerCase();
+    const obj = tree.objects.find(
+      (o) => String(o.address) === target || o.name.toLowerCase() === lower || o.label.toLowerCase() === lower,
+    );
+    if (!obj) {
+      console.error(`\x1b[31mNo DSP point or object "${target}".\x1b[0m Try: pisound dsp catalog ${target}`);
+      process.exit(1);
+    }
+    body = { object: obj.address };
+    points = flattenTree({ ...tree, objects: [obj] });
+  }
+
+  const started = await fetchJson<{ id: string }>('/api/v1/dsp/sweep', { method: 'POST', body: JSON.stringify(body) });
+  const job = await waitForSweepJob(started.id);
+  const values = await fetchValuesByKey();
+  for (const line of formatReadTable(points, values)) console.log(line);
+  console.log(`\nConfirmed ${job.confirmed} of ${points.length}   No answer: ${job.unconfirmed.length}`);
+}
+
+/** `pisound dsp dump [--json]`: sweeps the whole catalog and prints every point. --json prints the values. */
+async function runDspDump(args: string[]): Promise<void> {
+  const usage = 'Usage: pisound dsp dump [--json]';
+  const json = args.includes('--json');
+  if (args.some((a) => a !== '--json')) {
+    console.error(usage);
+    process.exit(1);
+  }
+  const started = await fetchJson<{ id: string }>('/api/v1/dsp/sweep', { method: 'POST', body: JSON.stringify({ all: true }) });
+  const job = await waitForSweepJob(started.id);
+  if (json) {
+    const res = await fetchJson<{ values: ValueItem[]; at: string }>('/api/v1/dsp/values');
+    console.log(JSON.stringify(res, null, 2));
+    return;
+  }
+  const points = flattenTree(await fetchCatalog());
+  const values = await fetchValuesByKey();
+  for (const line of formatDumpTable(points, values)) console.log(line);
+  console.log(`\nConfirmed ${job.confirmed} of ${points.length}   No answer: ${job.unconfirmed.length}`);
+}
+
+/**
+ * `pisound dsp watch [search] [--meters]`: a live table of the matching points, redrawn in place as
+ * the SSE stream (GET /api/v1/events, dsp_value) delivers values. Ctrl-C exits cleanly. Being an SSE
+ * client is what keeps meter points subscribed on the service; --meters only shows them in the table.
+ */
+async function runDspWatch(args: string[]): Promise<void> {
+  const usage = 'Usage: pisound dsp watch [search words] [--meters]';
+  let meters = false;
+  const words: string[] = [];
+  for (const a of args) {
+    if (a === '--meters') meters = true;
+    else if (a.startsWith('--')) {
+      console.error(usage);
+      process.exit(1);
+    } else words.push(a);
+  }
+  const search = words.join(' ').trim() || undefined;
+  const points = flattenTree(await fetchCatalog(search));
+  const table = new LiveTable({ points, meters });
+  const header = `${ANSI.bold}DSP WATCH${ANSI.reset}  ${search ? `filter: ${search}  ` : ''}${meters ? 'meters: on  ' : ''}(Ctrl-C to quit)`;
+
+  const controller = new AbortController();
+  let timer: NodeJS.Timeout | undefined;
+  const draw = (): void => {
+    timer = undefined;
+    const lines = table.render(header).map((line) => line + ANSI.eraseLine);
+    process.stdout.write(`${ANSI.home}${lines.join('\n')}${ANSI.clearDown}`);
+  };
+  const schedule = (): void => {
+    timer ??= setTimeout(draw, 200);
+  };
+  const quit = (code: number, note?: string): void => {
+    if (timer) clearTimeout(timer);
+    controller.abort();
+    process.stdout.write(`${ANSI.showCursor}\n${note ?? ''}`);
+    process.exit(code);
+  };
+  process.on('SIGINT', () => quit(0));
+  process.on('SIGTERM', () => quit(0));
+
+  process.stdout.write(`${ANSI.hideCursor}${ANSI.clearAll}`);
+  let res: Response;
+  try {
+    res = await fetch(`${API_BASE}/api/v1/events`, { headers: { accept: 'text/event-stream' }, signal: controller.signal });
+  } catch (err: unknown) {
+    quit(1, `Could not connect to ${API_BASE}: ${err instanceof Error ? err.message : String(err)}\n`);
+    return;
+  }
+  if (!res.ok || !res.body) {
+    quit(1, `Event stream refused: HTTP ${res.status}\n`);
+    return;
+  }
+  // Subscribe first, then read the current values: a value that arrives in between is kept by lastSeenAt.
+  for (const v of (await fetchJson<{ values: ValueItem[] }>('/api/v1/dsp/values')).values) table.apply(v);
+  draw();
+
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder();
+  const parser = new SseParser();
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      for (const message of parser.feed(decoder.decode(value, { stream: true }))) {
+        if (message.event !== 'dsp_value') continue;
+        try {
+          if (table.apply(JSON.parse(message.data) as ValueItem)) schedule();
+        } catch {
+          // A malformed message is skipped; the next one still updates the table.
+        }
+      }
+    }
+    quit(1, 'The service closed the event stream.\n');
+  } catch (err: unknown) {
+    if (controller.signal.aborted) return;
+    quit(1, `Event stream failed: ${err instanceof Error ? err.message : String(err)}\n`);
+  }
+}
+
 async function runDspCommand(args: string[]): Promise<void> {
   const sub = args[0];
+
+  if (sub === 'catalog') {
+    await runDspCatalog(args.slice(1));
+    return;
+  }
+
+  if (sub === 'read') {
+    await runDspRead(args.slice(1));
+    return;
+  }
+
+  if (sub === 'dump') {
+    await runDspDump(args.slice(1));
+    return;
+  }
+
+  if (sub === 'watch') {
+    await runDspWatch(args.slice(1));
+    return;
+  }
 
   if (sub === 'import') {
     await runDspImport(args.slice(1));
@@ -826,7 +1026,7 @@ async function runDspCommand(args: string[]): Promise<void> {
   }
 
   console.error(
-    `Usage: pisound dsp <import <design.device> [--out path] | points [--zone z] [--writable] | values | router | outputs | sakasti | video | set | router-set | sakasti-set | video-set | confirm | changes | gate [off|confirm] | watch-config [get|set ...] | sweep [--object x] [--all] [--wait] | drift [--object x] [--json]>`,
+    `Usage: pisound dsp <import <design.device> [--out path] | points [--zone z] [--writable] | values | router | outputs | sakasti | video | set | router-set | sakasti-set | video-set | confirm | changes | gate [off|confirm] | watch-config [get|set ...] | sweep [--object x] [--all] [--wait] | drift [--object x] [--json] | catalog [search] | read <id|object> | dump [--json] | watch [search] [--meters]>`,
   );
   process.exit(1);
 }
@@ -1243,6 +1443,10 @@ Usage:
                                            Change one point's watch entry. --editable needs --role admin
   pisound dsp watch-config set --file <entries.json> [--role admin]
                                            Replace the whole watch config from a JSON file
+  pisound dsp catalog [search]             The DSP catalog as objects, groups and points (search over label, slug, name, channel and alias)
+  pisound dsp read <id|object>             Sweep one point or object, then print the values (stale flag)
+  pisound dsp dump [--json]                Sweep the whole catalog and print every point (--json: the values)
+  pisound dsp watch [search] [--meters]    Live table of values, updated from the event stream (Ctrl-C to quit)
   pisound dsp sweep [--object <addr|name>] [--group g] [--all] [--wait]
                                            One-shot read of DSP values into the cache (subscribe, first value, unsubscribe)
   pisound dsp drift [--object <addr>] [--json]

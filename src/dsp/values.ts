@@ -93,11 +93,26 @@ export interface AddressedValue {
 
 export interface DspSnapshotItem {
   pointId: string;
+  /** Raw key `o<objectAddress>.p<paramId>`. Stable across renames. */
+  key: string;
   raw: number | undefined;
   percent: number | undefined;
-  /** Decoded by point kind: gain/meter → dB, frequency → Hz, mute/onoff/bypass/polarity → boolean; others raw. */
-  value: number | boolean | null;
+  /**
+   * Decoded by point kind: gain/meter → dB, frequency → Hz, mute/onoff/bypass/polarity → boolean,
+   * enum → its value string (generated catalog only); others raw.
+   */
+  value: number | boolean | string | null;
   at: string;
+  /** Time of the last value message for this parameter. */
+  lastSeenAt: string;
+  /** True while the subscription watchdog considers the value out of date. */
+  stale: boolean;
+  source: DspCacheSource;
+}
+
+/** Raw key of an address: `o<objectAddress>.p<paramId>`. */
+export function rawKeyOf(objectAddress: number, paramId: number): string {
+  return `o${objectAddress}.p${paramId}`;
 }
 
 function keyOf(objectAddress: number, paramId: number): string {
@@ -247,10 +262,14 @@ export class DspValueCache {
     if (!entry) return undefined;
     return {
       pointId: point.id,
+      key: rawKeyOf(point.objectAddress, point.paramId),
       raw: entry.raw,
       percent: entry.percent,
       value: decodeValue(point, entry.raw),
       at: entry.at,
+      lastSeenAt: entry.lastSeenAt,
+      stale: entry.stale,
+      source: entry.source,
     };
   }
 

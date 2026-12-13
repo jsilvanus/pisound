@@ -130,7 +130,7 @@
         "tags": ["core"],
         "operationId": "streamEvents",
         "summary": "Server-Sent Events stream",
-        "description": "Sends an initial snapshot event, then one event per change. Event names: snapshot (data: Status), mic_change (data: Channel), preset_change, bulk_change, mix_master_change (data: MixMasterState), mix_channel_change, dsp_value (data: DspValue, live DSP reads), gate_change (data: WriteGate, when either layer of the write gate changes).",
+        "description": "Sends an initial snapshot event, then one event per change. Event names: snapshot (data: Status), mic_change (data: Channel), preset_change, bulk_change, mix_master_change (data: MixMasterState), mix_channel_change, dsp_value (data: DspValue, live DSP reads; key is the raw key of the point, announced for points of the effective catalog), gate_change (data: WriteGate, when either layer of the write gate changes).",
         "responses": {
           "200": {
             "description": "text/event-stream",
@@ -657,12 +657,80 @@
         }
       }
     },
+    "/api/v1/dsp/catalog": {
+      "get": {
+        "tags": ["dsp-read"],
+        "operationId": "getDspCatalog",
+        "summary": "Effective DSP catalog as a tree: objects, groups and points",
+        "description": "Read only: never sends to the DSP. Lists every point of the effective catalog (generated from the design when PISOUND_DSP_CATALOG_PATH is set, otherwise the built-in catalog), grouped by object and then by group. q is a case-insensitive search: every whitespace-separated term must match the label, slug, name, channelName or an alias of a point. visible=1 keeps only the points the watch config shows. object keeps one object address. Each point carries its label, kind, unit, zone, editable, subscribable, visible and subscribe.",
+        "parameters": [
+          {
+            "name": "q",
+            "in": "query",
+            "required": false,
+            "schema": { "type": "string" },
+            "description": "Search text. Terms are matched against label, slug, name, channelName and aliases."
+          },
+          {
+            "name": "visible",
+            "in": "query",
+            "required": false,
+            "schema": { "type": "string", "enum": ["1", "0"] },
+            "description": "1: only points visible in the watch config."
+          },
+          {
+            "name": "object",
+            "in": "query",
+            "required": false,
+            "schema": { "type": "integer", "minimum": 0, "maximum": 16777215 },
+            "description": "Only points of this object address."
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Catalog tree",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/CatalogTree" } } }
+          },
+          "400": {
+            "description": "visible or object is not valid",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } }
+          }
+        }
+      }
+    },
+    "/api/v1/dsp/catalog/{id}": {
+      "get": {
+        "tags": ["dsp-read"],
+        "operationId": "getDspCatalogPoint",
+        "summary": "One catalog point",
+        "description": "Read only. The point is looked up by raw key (for example o260.p300), slug or alias (exact match). Unknown ids give 404.",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": { "type": "string" },
+            "description": "Raw key, slug or alias of the point."
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Catalog point",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/CatalogPoint" } } }
+          },
+          "404": {
+            "description": "Unknown point",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } }
+          }
+        }
+      }
+    },
     "/api/v1/dsp/values": {
       "get": {
         "tags": ["dsp-read"],
         "operationId": "getDspValues",
         "summary": "Every cached DSP value",
-        "description": "Values come from read subscriptions (PISOUND_DSP_READ). A value is null until read.",
+        "description": "Values come from read subscriptions (PISOUND_DSP_READ) and one-shot sweeps. A value is null until read. Every point of the effective catalog that has a cached value is listed, in catalog order. key is the raw key; pointId is the primary id (slug, or hand id for the built-in catalog). stale is true while the watchdog considers the value out of date; lastSeenAt is the time of the last value message; source is subscribe or sweep.",
         "responses": {
           "200": {
             "description": "Cached values",
@@ -1783,18 +1851,95 @@
           "verified": { "type": "boolean", "description": "false until a live read confirms the scaling." }
         }
       },
+      "CatalogPoint": {
+        "type": "object",
+        "required": ["id", "key", "slug", "aliases", "label", "objectAddress", "objectName", "paramId", "group", "name", "kind", "unit", "zone", "editable", "subscribable", "visible", "subscribe", "rateMs"],
+        "properties": {
+          "id": { "type": "string", "description": "Primary id: slug (generated catalog) or hand id (built-in)." },
+          "key": { "type": "string", "description": "Raw key o<object>.p<param>. Stable." },
+          "slug": { "type": "string" },
+          "aliases": { "type": "array", "items": { "type": "string" } },
+          "label": { "type": "string" },
+          "objectAddress": { "type": "integer" },
+          "objectName": { "type": "string" },
+          "objectLabel": { "type": ["string", "null"] },
+          "paramId": { "type": "integer" },
+          "group": { "type": "string", "description": "Group name, for example Channel 3. Empty when the parameter has no group." },
+          "channelName": { "type": ["string", "null"], "description": "Dock-derived channel name (Channel n groups of the generated catalog)." },
+          "name": { "type": "string" },
+          "kind": { "type": "string", "description": "Value kind: gain, mute, onoff, frequency, meter, bool, enum, string, raw and others." },
+          "unit": { "type": ["string", "null"] },
+          "min": { "type": ["number", "null"], "description": "Design minimum (raw)." },
+          "max": { "type": ["number", "null"], "description": "Design maximum (raw)." },
+          "designValue": { "type": ["number", "null"], "description": "Design value (raw)." },
+          "valueStrings": { "type": "array", "items": { "type": "string" }, "description": "Enum labels, indexed by raw value." },
+          "zone": { "$ref": "#/components/schemas/DspZone" },
+          "editable": { "type": "boolean", "description": "Effective: label layer editable, a writable kind, and the watch editable setting." },
+          "subscribable": { "type": "boolean", "description": "False for string parameters, which are never sent SUBSCRIBE." },
+          "visible": { "type": "boolean", "description": "Watch config: shown in operator views." },
+          "subscribe": { "type": "boolean", "description": "Watch config: kept live (false for points that are not subscribable)." },
+          "rateMs": { "type": "integer" }
+        }
+      },
+      "CatalogTree": {
+        "type": "object",
+        "required": ["source", "catalogSha256", "query", "count", "objects", "warnings"],
+        "properties": {
+          "source": { "type": "string", "enum": ["generated", "builtin"] },
+          "catalogSha256": { "type": ["string", "null"] },
+          "query": {
+            "type": "object",
+            "required": ["q", "visible", "object"],
+            "properties": {
+              "q": { "type": ["string", "null"] },
+              "visible": { "type": "boolean" },
+              "object": { "type": ["integer", "null"] }
+            }
+          },
+          "count": { "type": "integer", "description": "Points in the tree after filtering." },
+          "objects": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": ["address", "name", "label", "groups"],
+              "properties": {
+                "address": { "type": "integer" },
+                "name": { "type": "string" },
+                "label": { "type": "string" },
+                "groups": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "required": ["name", "channelName", "points"],
+                    "properties": {
+                      "name": { "type": "string" },
+                      "channelName": { "type": ["string", "null"] },
+                      "points": { "type": "array", "items": { "$ref": "#/components/schemas/CatalogPoint" } }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "warnings": { "type": "array", "items": { "type": "string" } }
+        }
+      },
       "DspValue": {
         "type": "object",
-        "required": ["pointId", "value", "at"],
+        "required": ["pointId", "key", "value", "at", "lastSeenAt", "stale", "source"],
         "properties": {
           "pointId": { "type": "string" },
+          "key": { "type": "string", "description": "Raw key o<object>.p<param>. Stable: use it to match live events to points." },
           "raw": { "type": "number", "description": "Raw London DI value, when read." },
           "percent": { "type": "number", "description": "Percent value, when read." },
           "value": {
-            "oneOf": [{ "type": "number" }, { "type": "boolean" }, { "type": "null" }],
-            "description": "Decoded: gain and meter in dB, frequency in Hz, mute/onoff/bypass/polarity boolean, others raw. null when unread."
+            "oneOf": [{ "type": "number" }, { "type": "boolean" }, { "type": "string" }, { "type": "null" }],
+            "description": "Decoded: gain and meter in dB, frequency in Hz, mute/onoff/bypass/polarity boolean, enum label string (generated catalog), others raw. null when unread."
           },
-          "at": { "type": "string", "format": "date-time" }
+          "at": { "type": "string", "format": "date-time" },
+          "lastSeenAt": { "type": "string", "format": "date-time", "description": "Time of the last value message for this parameter." },
+          "stale": { "type": "boolean", "description": "True while the subscription watchdog considers the value out of date." },
+          "source": { "type": "string", "enum": ["subscribe", "sweep"], "description": "subscribe: standing subscription; sweep: one-shot read." }
         }
       },
       "RouterView": {

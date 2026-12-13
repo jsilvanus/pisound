@@ -36,7 +36,15 @@ import {
 import { SoundwebClient } from './soundweb/client.js';
 import { SoundwebSimulator } from './soundweb/simulator.js';
 import { DSP_OBJECTS, findPoint, loadEffectiveCatalog, type DspZone } from './dsp/points.js';
-import { DspValueCache, builtinPointFor, parseValueMessage } from './dsp/values.js';
+import { DspValueCache, parseValueMessage, rawKeyOf } from './dsp/values.js';
+import {
+  buildCatalogTree,
+  buildValueItem,
+  findCatalogPoint,
+  type CatalogPointView,
+  type CatalogQuery,
+  type CatalogTreeView,
+} from './dsp/discovery/catalog-view.js';
 import {
   SubscriptionManager,
   planDspSubscriptions,
@@ -159,6 +167,8 @@ export class SoundManager extends EventEmitter {
   private readonly sweeps: SweepRunner;
   private readonly injectedCatalog: EffectiveCatalog | undefined;
   private effectiveCatalogPromise: Promise<EffectiveCatalog> | undefined;
+  /** The catalog once loaded. Used synchronously by the value listener (dsp_value carries the raw key). */
+  private loadedCatalog: EffectiveCatalog | undefined;
 
   constructor(options: SoundManagerOptions = {}) {
     super();
@@ -789,14 +799,34 @@ export class SoundManager extends EventEmitter {
 
   /** The effective catalog used by the watch config. Loaded once from the environment, then kept. */
   public getEffectiveCatalog(): Promise<EffectiveCatalog> {
-    if (this.injectedCatalog) return Promise.resolve(this.injectedCatalog);
+    if (this.injectedCatalog) {
+      this.loadedCatalog = this.injectedCatalog;
+      return Promise.resolve(this.injectedCatalog);
+    }
     if (!this.effectiveCatalogPromise) {
-      this.effectiveCatalogPromise = loadEffectiveCatalog().catch((err: unknown) => {
-        this.effectiveCatalogPromise = undefined;
-        throw err;
-      });
+      this.effectiveCatalogPromise = loadEffectiveCatalog()
+        .then((catalog) => {
+          this.loadedCatalog = catalog;
+          return catalog;
+        })
+        .catch((err: unknown) => {
+          this.effectiveCatalogPromise = undefined;
+          throw err;
+        });
     }
     return this.effectiveCatalogPromise;
+  }
+
+  /** Catalog tree for GET /api/v1/dsp/catalog (B10). Reads only. */
+  public async getDspCatalogTree(query: CatalogQuery = {}): Promise<CatalogTreeView> {
+    const catalog = await this.getEffectiveCatalog();
+    return buildCatalogTree(catalog, resolveWatch(catalog, await this.watchStore.load()), query);
+  }
+
+  /** One catalog point by raw key, slug or alias (GET /api/v1/dsp/catalog/:id). Undefined when unknown. */
+  public async getDspCatalogPoint(id: string): Promise<CatalogPointView | undefined> {
+    const catalog = await this.getEffectiveCatalog();
+    return findCatalogPoint(catalog, resolveWatch(catalog, await this.watchStore.load()), id);
   }
 
   /** Watch config and its resolution (B6). Reads only: changes nothing on the DSP. */
@@ -1104,7 +1134,7 @@ export class SoundManager extends EventEmitter {
     const point = findPoint(pointId);
     if (!point) return undefined;
     const value = this.dspCache.item(point)?.value;
-    return value === null || value === undefined ? undefined : value;
+    return value === null || value === undefined || typeof value === 'string' ? undefined : value;
   }
 
   /** Proposes a preset recall through the gate (zone pa). Nothing is sent until confirmed. */
@@ -1362,8 +1392,9 @@ export class SoundManager extends EventEmitter {
       if (!hit) return;
       this.subscriptions.noteValue(hit.objectAddress, hit.paramId);
       this.sweepWaiter.noteValue(hit.objectAddress, hit.paramId);
-      const point = builtinPointFor(hit.objectAddress, hit.paramId);
-      const item = point ? this.dspCache.item(point) : undefined;
+      // Only points of the loaded catalog are announced; the payload carries the raw key.
+      const point = this.loadedCatalog?.find(rawKeyOf(hit.objectAddress, hit.paramId));
+      const item = point ? buildValueItem(point, this.dspCache.getAt(hit.objectAddress, hit.paramId)) : undefined;
       if (item) this.emit('dsp_value', item);
     });
 

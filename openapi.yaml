@@ -1086,11 +1086,95 @@ paths:
                   error:
                     type: string
 
+  /api/v1/dsp/catalog:
+    get:
+      tags: [DSP Read]
+      summary: Effective DSP catalog as a tree (objects, groups, points)
+      operationId: getDspCatalog
+      description: Read only. Every point of the effective catalog grouped by object and group. q is a case-insensitive search (every whitespace-separated term must match label, slug, name, channelName or an alias). visible=1 keeps the points the watch config shows; object keeps one object address.
+      parameters:
+        - name: q
+          in: query
+          required: false
+          schema: {type: string}
+        - name: visible
+          in: query
+          required: false
+          schema: {type: string, enum: ["1", "0"]}
+        - name: object
+          in: query
+          required: false
+          schema: {type: integer, minimum: 0, maximum: 16777215}
+      responses:
+        "200":
+          description: Catalog tree
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [source, catalogSha256, query, count, objects, warnings]
+                properties:
+                  source: {type: string, enum: [generated, builtin]}
+                  catalogSha256: {type: [string, "null"]}
+                  count: {type: integer}
+                  objects:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        address: {type: integer}
+                        name: {type: string}
+                        label: {type: string}
+                        groups:
+                          type: array
+                          items:
+                            type: object
+                            properties:
+                              name: {type: string}
+                              channelName: {type: [string, "null"]}
+                              points:
+                                type: array
+                                items:
+                                  $ref: "#/components/schemas/CatalogPoint"
+                  warnings: {type: array, items: {type: string}}
+        "400":
+          description: visible or object is not valid
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+
+  /api/v1/dsp/catalog/{id}:
+    get:
+      tags: [DSP Read]
+      summary: One catalog point
+      operationId: getDspCatalogPoint
+      description: Looked up by raw key (o260.p300), slug or alias (exact match). Read only.
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: {type: string}
+      responses:
+        "200":
+          description: Catalog point
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CatalogPoint"
+        "404":
+          description: unknown_point
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+
   /api/v1/dsp/values:
     get:
       tags: [DSP Read]
       summary: Get DSP point values
       operationId: getDspValues
+      description: Every catalog point with a cached value, in catalog order. Each item has pointId, key (raw key), raw, percent, value (decoded), at, lastSeenAt, stale (true while the watchdog considers it out of date) and source (subscribe or sweep).
       responses:
         "200":
           description: Current DSP values
@@ -1408,9 +1492,93 @@ paths:
             application/json:
               schema:
                 type: object
+  /api/v1/dsp/drift:
+    get:
+      tags: [DSP Read]
+      summary: "Drift report: last sweep against the design values"
+      operationId: getDspDrift
+      description: Read only, never sends to the DSP. state is ok, or no_sweep when no sweep has finished (hint says what to do). unconfirmed lists points the design has and the last sweep did not answer. differing lists confirmed points whose live raw value is not the design value (meters, strings and other volatile kinds skipped; mutes and gains marked notable). catalogStale is true when the design file hash differs from the catalog's source hash. objectAddress limits the report to one object.
+      parameters:
+        - name: objectAddress
+          in: query
+          required: false
+          schema: {type: integer, minimum: 0, maximum: 16777215}
+      responses:
+        "200":
+          description: Drift report
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [state, sweepId, sweepAt, catalogStale, unconfirmed, differing, counts]
+                properties:
+                  state: {type: string, enum: [ok, no_sweep]}
+                  hint: {type: string}
+                  sweepId: {type: [string, "null"]}
+                  sweepAt: {type: [string, "null"], format: date-time}
+                  objectAddress: {type: [integer, "null"]}
+                  catalogStale: {type: boolean}
+                  catalogSha256: {type: [string, "null"]}
+                  designFileSha256: {type: [string, "null"]}
+                  unconfirmed:
+                    type: array
+                    items: {type: object, properties: {key: {type: string}, label: {type: string}, objectAddress: {type: integer}}}
+                  differing:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        key: {type: string}
+                        label: {type: string}
+                        objectAddress: {type: integer}
+                        designValue: {type: integer}
+                        liveValue: {type: integer}
+                        decoded:
+                          type: object
+                          properties:
+                            design: {}
+                            live: {}
+                            unit: {type: [string, "null"]}
+                        notable: {type: boolean}
+                  counts:
+                    type: object
+                    properties:
+                      unconfirmed: {type: integer}
+                      confirmed: {type: integer}
+                      differing: {type: integer}
+                      notable: {type: integer}
+                  warnings: {type: array, items: {type: string}}
 
 components:
   schemas:
+    CatalogPoint:
+      type: object
+      required: [id, key, slug, aliases, label, objectAddress, objectName, paramId, group, name, kind, unit, zone, editable, subscribable, visible, subscribe, rateMs]
+      properties:
+        id: {type: string, description: "Primary id: slug (generated) or hand id (built-in)."}
+        key: {type: string, description: "Raw key o<object>.p<param>. Stable."}
+        slug: {type: string}
+        aliases: {type: array, items: {type: string}}
+        label: {type: string}
+        objectAddress: {type: integer}
+        objectName: {type: string}
+        objectLabel: {type: [string, "null"]}
+        paramId: {type: integer}
+        group: {type: string}
+        channelName: {type: [string, "null"]}
+        name: {type: string}
+        kind: {type: string}
+        unit: {type: [string, "null"]}
+        min: {type: [number, "null"]}
+        max: {type: [number, "null"]}
+        designValue: {type: [number, "null"]}
+        valueStrings: {type: array, items: {type: string}}
+        zone: {type: string, enum: [pa, sakasti, stream, radio, input, meter]}
+        editable: {type: boolean, description: "Effective: label editable, writable kind and watch editable."}
+        subscribable: {type: boolean}
+        visible: {type: boolean}
+        subscribe: {type: boolean}
+        rateMs: {type: integer}
     Error:
       type: object
       properties:
