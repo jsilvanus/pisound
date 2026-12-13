@@ -176,6 +176,7 @@ Rules:
 - Anything in zone `pa` (PA changes, presets, reset) needs double confirmation with the restatement hash.
 - Sali mix: the `sali` mix is labelled "Puhemikit (Mic Mixer, ei Sali-pääsumma)". Its master is the Mic Mixer main fader (Obj 260 param 20000/20001), not the final PA sum (P72, read only) and not Saarnatuoli. See CONTRACT.md section 4.
 - OpenAPI: `GET /api/v1/openapi.json` (source `docs/openapi.json`). Point table: `docs/dsp-points.md`, regenerate with `pnpm docs:points`.
+- Migrating the hand catalog to labels: `pnpm tsx scripts/export-hand-labels.ts --out <path>` writes the 467 built-in points as a label layer (raw key, old id as alias, label, zone, editable). **The output belongs in the venue's private repo, next to the design export, and is never committed here.** `--out` inside this repository is refused. Without `--out` it writes to stdout.
 
 **AGC gate (separate from the write gate).** The `agc-pi` fader rider (100 ms loop) is not proposed. It has its own gate, with two layers (effective = the stricter of the two):
 - Hard: `PISOUND_AGC_WRITE=bypass` (env). Anything else is off. Default off.
