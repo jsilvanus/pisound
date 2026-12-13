@@ -6,7 +6,14 @@
  * Pure data: no I/O, no network.
  */
 
+// Type-only imports: discovery modules import values.ts, which reads DSP_POINTS at load time.
+// loadEffectiveCatalog() imports them lazily to keep this module free of a runtime cycle.
+import type { BasePoint, EffectiveCatalog, LabelLayer } from './discovery/labels.js';
+
 export type DspZone = 'pa' | 'sakasti' | 'stream' | 'radio' | 'input' | 'meter';
+
+/** All zones, in the order used by the docs. Label files must use one of these. */
+export const DSP_ZONES: readonly DspZone[] = ['pa', 'sakasti', 'stream', 'radio', 'input', 'meter'];
 
 export type DspKind =
   | 'gain'
@@ -350,4 +357,67 @@ export function findPoint(id: string): DspPoint | undefined {
 /** All points in a zone, in catalog order. */
 export function pointsByZone(zone: DspZone): DspPoint[] {
   return DSP_POINTS.filter((p) => p.zone === zone);
+}
+
+/** The built-in hand catalog as base points for the effective catalog. Keeps zone and writable. */
+export function builtinBasePoints(): BasePoint[] {
+  return DSP_POINTS.map((p) => ({
+    key: `o${p.objectAddress}.p${p.paramId}`,
+    slug: p.id,
+    objectAddress: p.objectAddress,
+    objectName: '',
+    paramId: p.paramId,
+    group: '',
+    name: p.label,
+    defaultLabel: p.label,
+    kind: p.kind,
+    unit: null,
+    min: null,
+    max: null,
+    designValue: null,
+    subscribable: true,
+    verified: p.verified,
+    baseZone: p.zone,
+    baseEditable: p.writable,
+  }));
+}
+
+/**
+ * Loads the effective catalog for the service, from the environment:
+ *   PISOUND_DSP_CATALOG_PATH  generated catalog JSON (`pisound dsp import`). Unset: built-in hand catalog.
+ *   PISOUND_DSP_LABELS_PATH   label layer JSON. Unset: nothing is labelled (zone pa, not editable).
+ * A missing catalog or label file falls back (with a warning) instead of stopping the service.
+ * A file that exists but is invalid throws, so a bad edit is never applied silently.
+ */
+export async function loadEffectiveCatalog(env: NodeJS.ProcessEnv = process.env): Promise<EffectiveCatalog> {
+  const { buildEffectiveCatalog, buildGeneratedEffectiveCatalog, loadLabelLayer } = await import('./discovery/labels.js');
+  const { loadCatalog } = await import('./discovery/catalog.js');
+  const catalogPath = env.PISOUND_DSP_CATALOG_PATH?.trim() || undefined;
+  const labelsPath = env.PISOUND_DSP_LABELS_PATH?.trim() || undefined;
+  const warnings: string[] = [];
+
+  let labels: LabelLayer | null = null;
+  if (labelsPath) {
+    try {
+      labels = await loadLabelLayer(labelsPath);
+    } catch (err) {
+      if (!isMissingFile(err)) throw err;
+      warnings.push(`label file not found (${labelsPath}): all points are unlabelled`);
+    }
+  }
+
+  if (catalogPath) {
+    try {
+      const generated = await loadCatalog(catalogPath);
+      return buildGeneratedEffectiveCatalog(generated, labels, warnings);
+    } catch (err) {
+      if (!isMissingFile(err)) throw err;
+      warnings.push(`catalog file not found (${catalogPath}): using the built-in hand catalog`);
+    }
+  }
+  return buildEffectiveCatalog('builtin', builtinBasePoints(), labels, warnings);
+}
+
+function isMissingFile(err: unknown): boolean {
+  return typeof err === 'object' && err !== null && (err as NodeJS.ErrnoException).code === 'ENOENT';
 }

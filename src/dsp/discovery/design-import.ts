@@ -119,7 +119,8 @@ export function importDesignXml(xml: string): DesignImport {
     const text = decodeXmlEntities(buf).trim();
     switch (target.kind) {
       case 'dockName':
-        if (text) target.owner[target.section].push(text);
+        // Keep empty names as '' so the dock index stays aligned with `Channel n`.
+        target.owner[target.section].push(text);
         break;
       case 'min':
         target.open.param.min = toNumberOrNull(text);
@@ -226,8 +227,9 @@ export function importDesignXml(xml: string): DesignImport {
       }
       case 'Name': {
         const top = frames[frames.length - 1];
-        if (top?.obj && top.section && !selfClosing) {
-          target = { kind: 'dockName', owner: top.obj, section: top.section };
+        if (top?.obj && top.section) {
+          if (selfClosing) top.obj[top.section].push(''); // <Name/> is an empty dock name
+          else target = { kind: 'dockName', owner: top.obj, section: top.section };
         }
         break;
       }

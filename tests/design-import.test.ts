@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { importDesignXml, decodeXmlEntities } from '../src/dsp/discovery/design-import.js';
+import { buildCatalog } from '../src/dsp/discovery/catalog.js';
 
 const FIXTURE = readFileSync(fileURLToPath(new URL('./fixtures/design-sample.device', import.meta.url)), 'utf8');
 
@@ -71,4 +72,37 @@ test('design import: XML entities are decoded', () => {
 
 test('design import: fails on a document without a Node element', () => {
   assert.throws(() => importDesignXml('<Foo/>'), /no Node element/);
+});
+
+test('design import: empty dock names stay in place so the dock index matches Channel n', () => {
+  // Docks 2 and 3 have an empty <Name></Name> and a self-closing <Name/>. Both must keep their slot.
+  const xml = `<Node Name="EMPTY-DOCKS">
+  <Node Name="EMPTY-DOCKS" Address="1" ClassID="301" Version="1">
+    <Objects>
+      <Object Name="Audio" Address="0" ClassID="8" Version="1">
+        <Object Name="Speech Mixer" Address="260" ClassID="320" Version="1">
+          <Inputs Count="4">
+            <WireDock><Name>Lectern</Name></WireDock>
+            <WireDock><Name></Name></WireDock>
+            <WireDock><Name/></WireDock>
+            <WireDock><Name>Organ</Name></WireDock>
+          </Inputs>
+          <StateVariable Name="Gain" ID="300" ClassID="106" Version="1" DefaultValue="0" Group="Channel 4">
+            <Min>-400000</Min>
+            <Max>100000</Max>
+            <Value>0</Value>
+          </StateVariable>
+        </Object>
+      </Object>
+    </Objects>
+  </Node>
+</Node>`;
+  const d = importDesignXml(xml);
+  const mixer = d.objects.find((o) => o.address === 260)!;
+  assert.deepEqual(mixer.inputs, ['Lectern', '', '', 'Organ']);
+  const cat = buildCatalog(d, { file: 'inline.device', sha256: 'test', importedAt: '2026-12-13T00:00:00.000Z' });
+  assert.equal(cat.points.find((p) => p.key === 'o260.p300')!.channelName, 'Organ');
+  const ch2 = importDesignXml(xml.replace('Group="Channel 4"', 'Group="Channel 2"'));
+  const cat2 = buildCatalog(ch2, { file: 'inline.device', sha256: 'test', importedAt: '2026-12-13T00:00:00.000Z' });
+  assert.equal(cat2.points.find((p) => p.key === 'o260.p300')!.channelName, 'Channel 2');
 });
