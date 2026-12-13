@@ -1014,6 +1014,43 @@
         }
       }
     },
+    "/api/v1/dsp/drift": {
+      "get": {
+        "tags": ["dsp-read"],
+        "operationId": "getDspDrift",
+        "summary": "Drift report: last sweep against the design values",
+        "description": "Read only: never sends to the DSP. state is ok, or no_sweep when no sweep has finished yet (hint says what to do). unconfirmed lists points the design has and the last sweep did not get a value for. differing lists confirmed points whose live raw value is not the design value; meters, string parameters and other volatile kinds are skipped, and mutes and gains that differ are marked notable (for example a microphone left muted). catalogStale is true when the design file at PISOUND_DSP_DESIGN_PATH has a different SHA-256 than the catalog was imported from (false when the path is unset). ?objectAddress limits the lists to one object.",
+        "parameters": [{"name": "objectAddress", "in": "query", "required": false, "schema": {"type": "integer", "minimum": 0, "maximum": 16777215}, "description": "Only points of this object address."}],
+        "responses": {
+          "200": {
+            "description": "Drift report",
+            "content": {"application/json": {"schema": {"type": "object", "required": ["state", "sweepId", "sweepAt", "catalogStale", "unconfirmed", "differing", "counts"], "properties": {
+              "state": {"type": "string", "enum": ["ok", "no_sweep"]},
+              "hint": {"type": "string", "description": "Only with state no_sweep."},
+              "sweepId": {"type": ["string", "null"]},
+              "sweepAt": {"type": ["string", "null"], "format": "date-time", "description": "When the last completed sweep finished. Null when no sweep has run."},
+              "objectAddress": {"type": ["integer", "null"]},
+              "catalogStale": {"type": "boolean"},
+              "catalogSha256": {"type": ["string", "null"]},
+              "designFileSha256": {"type": ["string", "null"]},
+              "unconfirmed": {"type": "array", "items": {"type": "object", "required": ["key", "label", "objectAddress"], "properties": {"key": {"type": "string"}, "label": {"type": "string"}, "objectAddress": {"type": "integer"}}}},
+              "differing": {"type": "array", "items": {"type": "object", "required": ["key", "label", "designValue", "liveValue", "decoded", "notable"], "properties": {
+                "key": {"type": "string"},
+                "label": {"type": "string"},
+                "objectAddress": {"type": "integer"},
+                "designValue": {"type": "integer", "description": "Raw design value."},
+                "liveValue": {"type": "integer", "description": "Raw value from the cache."},
+                "decoded": {"type": "object", "properties": {"design": {}, "live": {}, "unit": {"type": ["string", "null"]}}},
+                "notable": {"type": "boolean", "description": "True for mutes and gains that differ."}
+              }}},
+              "counts": {"type": "object", "properties": {"unconfirmed": {"type": "integer"}, "confirmed": {"type": "integer"}, "differing": {"type": "integer"}, "notable": {"type": "integer"}}},
+              "warnings": {"type": "array", "items": {"type": "string"}}
+            }}}}
+          },
+          "400": {"description": "bad_object_address: objectAddress is not an integer 0..16777215", "content": {"application/json": {"schema": {"type": "object", "properties": {"error": {"type": "string"}, "message": {"type": "string"}}}}}}
+        }
+      }
+    },
     "/api/v1/dsp/watch": {
       "get": {
         "tags": [

@@ -44,6 +44,7 @@ import {
   WATCHDOG_TICK_MS,
 } from './dsp/discovery/subscriptions.js';
 import { SweepRunner, SweepWaiter, readSweepMax, type SweepIo, type SweepJob } from './dsp/discovery/sweep.js';
+import { buildDriftReport, sha256OfFile, type DriftReport } from './dsp/discovery/drift.js';
 import {
   DspChangeGate,
   type ChangeItem,
@@ -1453,6 +1454,30 @@ export class SoundManager extends EventEmitter {
   /** A sweep job by id, or undefined when unknown or no longer kept (the last 5 are kept). */
   public getDspSweep(id: string): SweepJob | undefined {
     return this.sweeps.get(id);
+  }
+
+  /**
+   * Drift report (B9): the last completed sweep against the design values, and the design file hash
+   * against the catalog's source hash. Reads only; sends nothing to the DSP.
+   */
+  public async getDspDrift(opts: { objectAddress?: number | undefined } = {}): Promise<DriftReport> {
+    const catalog = await this.getEffectiveCatalog();
+    const warnings: string[] = [];
+    let designFileSha256: string | undefined;
+    const designPath = process.env.PISOUND_DSP_DESIGN_PATH?.trim() || undefined;
+    if (designPath) {
+      try {
+        designFileSha256 = await sha256OfFile(designPath);
+      } catch (err: unknown) {
+        if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
+        warnings.push('design file not found (PISOUND_DSP_DESIGN_PATH): catalog staleness not checked');
+      }
+    }
+    return buildDriftReport(catalog, this.sweeps.lastCompleted(), this.dspCache, {
+      designFileSha256,
+      objectAddress: opts.objectAddress,
+      warnings,
+    });
   }
 
   /** An SSE client attached: meter points are subscribed while at least one client is attached. */

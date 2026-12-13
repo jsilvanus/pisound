@@ -547,6 +547,19 @@ export function createServer(options: ServerOptions = {}): {
     return job;
   });
 
+  // 17g. Drift report (B9): last sweep against the design values, plus design file staleness. Read only.
+  app.get<{ Querystring: { objectAddress?: string } }>('/api/v1/dsp/drift', async (req, reply) => {
+    const raw = req.query.objectAddress;
+    let objectAddress: number | undefined;
+    if (raw !== undefined) {
+      if (!/^\d+$/.test(raw) || Number(raw) > 0xffffff) {
+        return reply.status(400).send({ error: 'bad_object_address', message: 'objectAddress must be an integer 0..16777215' });
+      }
+      objectAddress = Number(raw);
+    }
+    return manager.getDspDrift({ objectAddress });
+  });
+
   // 18. Multi-mix management: List all configured mixes and master levels
   app.get('/api/v1/mixes', async () => {
     return {
