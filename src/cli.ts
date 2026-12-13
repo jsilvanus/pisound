@@ -1,4 +1,7 @@
 #!/usr/bin/env node
+import { createHash } from 'node:crypto';
+import { readFile } from 'node:fs/promises';
+import { basename } from 'node:path';
 import type {
   AudioMixConfig,
   ChannelMixSend,
@@ -19,6 +22,8 @@ import type {
   SakastiView,
   VideoChannelView,
 } from './dsp/views.js';
+import { importDesignXml } from './dsp/discovery/design-import.js';
+import { buildCatalog, saveCatalog } from './dsp/discovery/catalog.js';
 
 const API_BASE = process.env.PISOUND_API_URL || 'http://127.0.0.1:3105';
 
@@ -215,8 +220,72 @@ async function proposeDspChange(path: string, body: unknown): Promise<void> {
   printDspProposal(res.proposal);
 }
 
+/**
+ * `pisound dsp import <design.device> [--out path]`: local, no daemon. Reads the Audio Architect
+ * export and writes the generated catalog atomically to --out or PISOUND_DSP_CATALOG_PATH.
+ */
+async function runDspImport(args: string[]): Promise<void> {
+  const usage = `Usage: pisound dsp import <design.device> [--out path]  (default out: PISOUND_DSP_CATALOG_PATH)`;
+  let designPath: string | undefined;
+  let out = process.env.PISOUND_DSP_CATALOG_PATH || undefined;
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i] ?? '';
+    if (a === '--out') {
+      const v = args[i + 1];
+      if (!v || v.startsWith('--')) {
+        console.error(usage);
+        process.exit(1);
+      }
+      out = v;
+      i++;
+    } else if (a.startsWith('--') || designPath !== undefined) {
+      console.error(usage);
+      process.exit(1);
+    } else {
+      designPath = a;
+    }
+  }
+  if (!designPath) {
+    console.error(usage);
+    process.exit(1);
+  }
+  if (!out) {
+    console.error('No --out given and PISOUND_DSP_CATALOG_PATH is unset.');
+    process.exit(1);
+  }
+
+  const bytes = await readFile(designPath);
+  const sha256 = createHash('sha256').update(bytes).digest('hex');
+  const design = importDesignXml(bytes.toString('utf8'));
+  const catalog = buildCatalog(design, {
+    file: basename(designPath),
+    sha256,
+    importedAt: new Date().toISOString(),
+  });
+  await saveCatalog(out, catalog);
+
+  const points = catalog.points;
+  const subscribable = points.filter((p) => p.subscribable).length;
+  const named = points.filter((p) => p.channelName !== undefined).length;
+  const unverified = points.filter((p) => !p.verified).length;
+  console.log(`\x1b[1mDSP import\x1b[0m ${basename(designPath)} (sha256 ${sha256.slice(0, 12)})`);
+  console.log(`  objects:           ${catalog.objects.length}`);
+  console.log(`  points:            ${points.length}`);
+  console.log(`  subscribable:      ${subscribable}`);
+  console.log(`  not subscribable:  ${points.length - subscribable}`);
+  console.log(`  channel-named:     ${named}`);
+  console.log(`  unverified:        ${unverified}`);
+  console.log(`  skipped (logic/linking objects): ${design.skipped.logicObjects}/${design.skipped.linkingObjects}`);
+  console.log(`Wrote ${out}`);
+}
+
 async function runDspCommand(args: string[]): Promise<void> {
   const sub = args[0];
+
+  if (sub === 'import') {
+    await runDspImport(args.slice(1));
+    return;
+  }
 
   if (sub === 'points') {
     const params = new URLSearchParams();
@@ -481,7 +550,7 @@ async function runDspCommand(args: string[]): Promise<void> {
   }
 
   console.error(
-    `Usage: pisound dsp <points [--zone z] [--writable] | values | router | outputs | sakasti | video | set | router-set | sakasti-set | video-set | confirm | changes | gate [off|confirm]>`,
+    `Usage: pisound dsp <import <design.device> [--out path] | points [--zone z] [--writable] | values | router | outputs | sakasti | video | set | router-set | sakasti-set | video-set | confirm | changes | gate [off|confirm]>`,
   );
   process.exit(1);
 }
@@ -876,6 +945,7 @@ Usage:
   pisound wireless all-on                  Unmute all wireless mics
   pisound preset <normal|mixer|open|mute>  Recall an audio routing preset
   pisound agc gate [off|bypass]            Show or set the AGC gate (soft layer; hard is PISOUND_AGC_WRITE)
+  pisound dsp import <design.device> [--out p] Generate the DSP catalog from an Audio Architect export (default out: PISOUND_DSP_CATALOG_PATH)
   pisound dsp points [--zone z] [--writable] List DSP point catalog (zones: pa, sakasti, stream, radio, input, meter)
   pisound dsp values                       Show cached DSP values (decoded, with raw)
   pisound dsp router                       14x14 router matrix (● on, · off, ? not read)
