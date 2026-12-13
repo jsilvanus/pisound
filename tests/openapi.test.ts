@@ -8,7 +8,7 @@ import { SoundManager } from '../src/manager.js';
 
 const OPENAPI_FILE = resolve(dirname(fileURLToPath(import.meta.url)), '..', 'docs', 'openapi.json');
 const HTTP_METHODS = ['get', 'post', 'put', 'delete', 'patch'];
-const KNOWN_TAGS = new Set(['core', 'mics', 'mixes', 'presets', 'dsp-read', 'dsp-write']);
+const KNOWN_TAGS = new Set(['core', 'mics', 'mixes', 'presets', 'dsp-read', 'dsp-write', 'dsp-watch']);
 
 /** Fastify ':param' pattern to OpenAPI '{param}'. */
 const toOpenApiPath = (path: string): string => path.replace(/:([A-Za-z_][A-Za-z0-9_]*)/g, '{$1}');

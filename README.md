@@ -139,6 +139,8 @@ Environment variables:
 | `PISOUND_DSP_READ` | `1` | `0` disables the read-only subscriptions. |
 | `PISOUND_DSP_METERS` | off | `1` subscribes to the meter points. |
 | `PISOUND_DSP_METER_MS` | `500` | Meter subscription rate in milliseconds. |
+| `PISOUND_DSP_WATCH_PATH` | unset | Watch config file (visible, subscribe, rate and editable per point, see `/api/v1/dsp/watch`). Unset keeps the config in memory only. |
+| `PISOUND_DSP_MAX_SUBS` | `800` | Subscription budget: points with an effective subscribe. A PUT or PATCH over it is refused with 409. |
 
 Two layers gate every write (hard and soft; the effective mode is the stricter of the two):
 - **Hard**: `PISOUND_DSP_WRITE` from the environment, fixed for the life of the process.

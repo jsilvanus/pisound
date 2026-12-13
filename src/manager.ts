@@ -35,7 +35,14 @@ import {
 } from './protocol/london-di.js';
 import { SoundwebClient } from './soundweb/client.js';
 import { SoundwebSimulator } from './soundweb/simulator.js';
-import { DSP_OBJECTS, DSP_POINTS, findPoint, objectIdBytes, type DspZone } from './dsp/points.js';
+import {
+  DSP_OBJECTS,
+  DSP_POINTS,
+  findPoint,
+  loadEffectiveCatalog,
+  objectIdBytes,
+  type DspZone,
+} from './dsp/points.js';
 import { DspValueCache } from './dsp/values.js';
 import {
   DspChangeGate,
@@ -46,6 +53,26 @@ import {
   type DspPointValue,
 } from './dsp/gate.js';
 import { AgcGate, type AgcGateMode, type AgcGateState } from './dsp/agc-gate.js';
+import type { EffectiveCatalog } from './dsp/discovery/labels.js';
+import {
+  WatchStore,
+  applyPointPatch,
+  assertEditableChange,
+  buildWatchView,
+  canonicalTarget,
+  canonicalizeWatch,
+  checkBudget,
+  parseWatchConfig,
+  parseWatchPatch,
+  readSubscriptionBudget,
+  resolveWatch,
+  WatchError,
+  type WatchConfig,
+  type WatchEntry,
+  type WatchPatch,
+  type WatchPointSetting,
+  type WatchView,
+} from './dsp/discovery/watch.js';
 
 /** Rate for the read-only DSP subscriptions (non-meter points), in ms. */
 const DSP_SUBSCRIBE_RATE_MS = 100;
@@ -100,6 +127,21 @@ export interface SoundManagerOptions {
   agcWriteMode?: AgcGateMode | undefined;
   /** Soft layer of the AGC gate (runtime). Default 'off' at every start-up. Ignored unless hard is 'bypass'. */
   agcSoftMode?: AgcGateMode | undefined;
+  /** Effective catalog for the watch config. Default: loadEffectiveCatalog() from the environment. */
+  effectiveCatalog?: EffectiveCatalog | undefined;
+  /** Watch config file. Default: PISOUND_DSP_WATCH_PATH. Unset means the config is kept in memory only. */
+  dspWatchPath?: string | undefined;
+  /** Subscription budget. Default: PISOUND_DSP_MAX_SUBS, else 800. */
+  dspMaxSubs?: number | undefined;
+}
+
+/** Result of changing one point's watch entry. */
+export interface WatchPointResult {
+  target: { point: string };
+  /** The stored entry for the point, or null when nothing is set. */
+  entry: WatchEntry | null;
+  effective: WatchPointSetting;
+  budget: { max: number; used: number };
 }
 
 export class SoundManager extends EventEmitter {
@@ -115,11 +157,23 @@ export class SoundManager extends EventEmitter {
   private readonly dspCache = new DspValueCache();
   private readonly dspGate: DspChangeGate;
   private readonly agcGate: AgcGate;
+  private readonly watchStore: WatchStore;
+  private readonly watchMaxSubs: number;
+  private readonly watchWarnings: string[];
+  private readonly injectedCatalog: EffectiveCatalog | undefined;
+  private effectiveCatalogPromise: Promise<EffectiveCatalog> | undefined;
 
   constructor(options: SoundManagerOptions = {}) {
     super();
     this.mode = options.mode || (process.env.PISOUND_MODE === 'production' ? 'production' : 'simulation');
     this.currentPreset = KNOWN_PRESETS[options.initialPreset || 'normal'];
+
+    const watchPath = options.dspWatchPath ?? (process.env.PISOUND_DSP_WATCH_PATH?.trim() || undefined);
+    this.watchStore = new WatchStore(watchPath);
+    this.injectedCatalog = options.effectiveCatalog;
+    const budget = readSubscriptionBudget();
+    this.watchMaxSubs = options.dspMaxSubs ?? budget.max;
+    this.watchWarnings = budget.warnings;
 
     // 1. Configure audio mixes (Sali, Striimi, WebRadio, or custom)
     const mixList = options.mixes || DEFAULT_MIXES;
@@ -711,6 +765,79 @@ export class SoundManager extends EventEmitter {
   /** The change gate for DSP writes. Every HTTP-initiated DSP write goes through it. */
   public getDspGate(): DspChangeGate {
     return this.dspGate;
+  }
+
+  /** The effective catalog used by the watch config. Loaded once from the environment, then kept. */
+  public getEffectiveCatalog(): Promise<EffectiveCatalog> {
+    if (this.injectedCatalog) return Promise.resolve(this.injectedCatalog);
+    if (!this.effectiveCatalogPromise) {
+      this.effectiveCatalogPromise = loadEffectiveCatalog().catch((err: unknown) => {
+        this.effectiveCatalogPromise = undefined;
+        throw err;
+      });
+    }
+    return this.effectiveCatalogPromise;
+  }
+
+  /** Watch config and its resolution (B6). Reads only: changes nothing on the DSP. */
+  public async getWatch(): Promise<WatchView> {
+    const catalog = await this.getEffectiveCatalog();
+    return this.watchViewOf(catalog, await this.watchStore.load());
+  }
+
+  /**
+   * Replaces the whole watch config (B6). Refused with admin_required when any `editable` value
+   * changes and `role` is not `admin`, and with subscription_budget_exceeded when the new config
+   * would subscribe more points than the budget. Nothing is saved when either check fails.
+   */
+  public async setWatch(body: unknown, opts: { role?: string | undefined } = {}): Promise<WatchView> {
+    const catalog = await this.getEffectiveCatalog();
+    const canonical = canonicalizeWatch(catalog, parseWatchConfig(body));
+    const next = await this.watchStore.update((current) => {
+      assertEditableChange(catalog, current, canonical, opts.role);
+      checkBudget(resolveWatch(catalog, canonical), this.watchMaxSubs);
+      return canonical;
+    });
+    return this.watchViewOf(catalog, next);
+  }
+
+  /**
+   * Changes one point's watch entry (B6). Fields not in the body keep their value; `null` clears a
+   * field. Same role and budget rules as setWatch. Unknown point: unknown_point.
+   */
+  public async patchWatch(
+    pointId: string,
+    body: unknown,
+    opts: { role?: string | undefined } = {},
+  ): Promise<WatchPointResult> {
+    const catalog = await this.getEffectiveCatalog();
+    const point = catalog.find(pointId);
+    if (!point) throw new WatchError('unknown_point', `unknown DSP point: ${pointId}`);
+    const patch: WatchPatch = parseWatchPatch(body);
+    const next = await this.watchStore.update((current) => {
+      const updated = applyPointPatch(catalog, current, point.key, patch);
+      assertEditableChange(catalog, current, updated, opts.role);
+      checkBudget(resolveWatch(catalog, updated), this.watchMaxSubs);
+      return updated;
+    });
+    const resolution = resolveWatch(catalog, next);
+    const effective = resolution.points.find((p) => p.key === point.key);
+    if (!effective) throw new WatchError('unknown_point', `unknown DSP point: ${pointId}`);
+    const entry = next.entries.find((e) => canonicalTarget(catalog, e.target)?.key === `point:${point.key}`);
+    return {
+      target: { point: point.key },
+      entry: entry ?? null,
+      effective,
+      budget: { max: this.watchMaxSubs, used: resolution.subscribed },
+    };
+  }
+
+  private watchViewOf(catalog: EffectiveCatalog, config: WatchConfig): WatchView {
+    return buildWatchView(catalog, config, {
+      persistent: this.watchStore.persistent,
+      max: this.watchMaxSubs,
+      warnings: this.watchWarnings,
+    });
   }
 
   /** Both layers of the write gate (hard, soft, effective). */
