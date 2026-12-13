@@ -1,0 +1,170 @@
+<Node Name="SAMPLE-DSP-1">
+	<VenueData Version="4">
+		<Building>0</Building>
+		<Floor>0</Floor>
+		<Room>Sample Room</Room>
+		<Container ID="1" Name="Rack 1" PositionX="0" PositionY="0" />
+	</VenueData>
+	<Node Name="SAMPLE-DSP-1" HiQnetDeviceKey="00000000-0000-0000-0000-000000000001" ClassName="Sample DSP" ClassID="301" Address="1" Version="1">
+		<VirtualDevices>
+			<VirtualDevice Index="0" Version="1" />
+			<VirtualDevice Index="1" Version="1" />
+			<VirtualDevice Index="2" Version="1" />
+		</VirtualDevices>
+		<Objects>
+			<Object Name="Linking" Address="0" ClassID="6" Version="1" />
+			<Object Name="Logic" Address="0" ClassID="7" Version="1">
+				<Object Name="L1" Address="1" ClassID="359" Version="1" />
+			</Object>
+			<Object Name="Audio" Address="0" ClassID="8" Version="1">
+				<Object Name="Input Card A" Address="1" ClassID="16" Version="1">
+					<StateVariable Name="Gain" ID="4" ClassID="106" Version="1" DefaultValue="0" Group="Channel 1">
+						<Min>-400000</Min>
+						<Max>100000</Max>
+						<Value>0</Value>
+					</StateVariable>
+					<StateVariable Name="Mute" ID="2000" ClassID="111" Version="1" DefaultValue="1" Group="Channel 1">
+						<Min>0</Min>
+						<Max>1</Max>
+						<Value>1</Value>
+					</StateVariable>
+				</Object>
+				<Object Name="Output Card D" Address="4" ClassID="17" Version="1">
+					<StateVariable Name="Mute" ID="2000" ClassID="111" Version="1" DefaultValue="0" Group="Channel 1">
+						<Min>0</Min>
+						<Max>1</Max>
+						<Value>0</Value>
+					</StateVariable>
+				</Object>
+				<Object Name="Mic Mixer" Address="260" ClassID="320" Version="1">
+					<Inputs Count="4">
+						<WireDock>
+							<Name>Lectern</Name>
+							<ConnectorType>Audio</ConnectorType>
+							<DockType>Ending</DockType>
+						</WireDock>
+						<WireDock>
+							<Name>Pulpit &amp; Floor</Name>
+							<ConnectorType>Audio</ConnectorType>
+							<DockType>Ending</DockType>
+						</WireDock>
+						<WireDock>
+							<Name>Choir</Name>
+							<ConnectorType>Audio</ConnectorType>
+							<DockType>Ending</DockType>
+						</WireDock>
+						<WireDock>
+							<Name>Organ</Name>
+							<ConnectorType>Audio</ConnectorType>
+							<DockType>Ending</DockType>
+						</WireDock>
+					</Inputs>
+					<StateVariable Name="Gain" ID="0" ClassID="106" Version="1" DefaultValue="0" Group="Channel 1">
+						<Min>-400000</Min>
+						<Max>100000</Max>
+						<Value>0</Value>
+					</StateVariable>
+					<StateVariable Name="Mute" ID="1" ClassID="111" Version="1" DefaultValue="1" Group="Channel 1">
+						<Min>0</Min>
+						<Max>1</Max>
+						<Value>1</Value>
+					</StateVariable>
+					<StateVariable Name="Gain" ID="300" ClassID="106" Version="1" DefaultValue="0" Group="Channel 4">
+						<Min>-400000</Min>
+						<Max>100000</Max>
+						<Value>0</Value>
+					</StateVariable>
+					<StateVariable Name="Mute" ID="301" ClassID="111" Version="1" DefaultValue="1" Group="Channel 4">
+						<Min>0</Min>
+						<Max>1</Max>
+						<Value>0</Value>
+					</StateVariable>
+					<StateVariable Name="Gain" ID="20000" ClassID="106" Version="1" DefaultValue="0" Group="Main">
+						<Min>-400000</Min>
+						<Max>100000</Max>
+						<Value>0</Value>
+					</StateVariable>
+					<StateVariable Name="Mute" ID="20001" ClassID="111" Version="1" DefaultValue="0" Group="Main">
+						<Min>0</Min>
+						<Max>1</Max>
+						<Value>0</Value>
+					</StateVariable>
+				</Object>
+				<Object Name="Router" Address="334" ClassID="323" Version="1">
+					<Inputs Count="2">
+						<WireDock>
+							<Name>Mic Mixer</Name>
+							<ConnectorType>Audio</ConnectorType>
+							<DockType>Ending</DockType>
+						</WireDock>
+						<WireDock>
+							<Name>Kanttori</Name>
+							<ConnectorType>Audio</ConnectorType>
+							<DockType>Ending</DockType>
+						</WireDock>
+					</Inputs>
+					<Outputs Count="2">
+						<WireDock>
+							<Name>Main L</Name>
+							<ConnectorType>Audio</ConnectorType>
+							<DockType>Starting</DockType>
+						</WireDock>
+						<WireDock>
+							<Name>Main R</Name>
+							<ConnectorType>Audio</ConnectorType>
+							<DockType>Starting</DockType>
+						</WireDock>
+					</Outputs>
+					<StateVariable Name="On" ID="0" ClassID="112" Version="1" DefaultValue="0" Group="Input 1">
+						<Min>0</Min>
+						<Max>1</Max>
+						<Value>1</Value>
+					</StateVariable>
+					<StateVariable Name="Gain" ID="16384" ClassID="106" Version="1" DefaultValue="0" Group="Input 1">
+						<Min>-400000</Min>
+						<Max>100000</Max>
+						<Value>0</Value>
+					</StateVariable>
+				</Object>
+				<Object Name="Sakasti EQ" Address="338" ClassID="271" Version="1">
+					<StateVariable Name="Bypass" ID="0" ClassID="112" Version="1" DefaultValue="0" Group="Band 1">
+						<Min>0</Min>
+						<Max>1</Max>
+						<Value>0</Value>
+					</StateVariable>
+					<StateVariable Name="Frequency" ID="1" ClassID="120" Version="1" DefaultValue="3000000" Group="Band 1">
+						<Min>1000000</Min>
+						<Max>4301030</Max>
+						<Value>3000000</Value>
+					</StateVariable>
+					<StateVariable Name="Boost/Cut" ID="2" ClassID="121" Version="1" DefaultValue="0" Group="Band 1">
+						<Min>-120000</Min>
+						<Max>120000</Max>
+						<Value>0</Value>
+					</StateVariable>
+				</Object>
+				<Object Name="Meter Card C" Address="5" ClassID="321" Version="1">
+					<StateVariable Name="Meter" ID="0" ClassID="131" Version="1" DefaultValue="-2000000" Group="Channel 1">
+						<Min>-2000000</Min>
+						<Max>2301029</Max>
+						<Value>-2000000</Value>
+					</StateVariable>
+				</Object>
+				<Object Name="Source Select" Address="300" ClassID="5500" Version="1">
+					<StateVariable Name="Source" ID="0" ClassID="113" Version="1" DefaultValue="0" Group="Select">
+						<Min>0</Min>
+						<Max>1</Max>
+						<Value>0</Value>
+						<SoundwebStateVariableValues>
+							<ValueString>Off</ValueString>
+							<ValueString>On</ValueString>
+						</SoundwebStateVariableValues>
+					</StateVariable>
+					<StateVariable Name="Name" ID="30" ClassID="918" Version="1" DefaultValue="&lt;Signal&gt;&lt;SignalName&gt;No Name&lt;/SignalName&gt;&lt;/Signal&gt;" Group="Select">
+						<Value>&lt;Signal&gt;&lt;SignalName&gt;No Name&lt;/SignalName&gt;&lt;/Signal&gt;</Value>
+					</StateVariable>
+				</Object>
+			</Object>
+		</Objects>
+	</Node>
+</Node>
