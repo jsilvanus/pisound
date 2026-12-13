@@ -35,15 +35,14 @@ import {
 } from './protocol/london-di.js';
 import { SoundwebClient } from './soundweb/client.js';
 import { SoundwebSimulator } from './soundweb/simulator.js';
+import { DSP_OBJECTS, findPoint, loadEffectiveCatalog, type DspZone } from './dsp/points.js';
+import { DspValueCache, builtinPointFor } from './dsp/values.js';
 import {
-  DSP_OBJECTS,
-  DSP_POINTS,
-  findPoint,
-  loadEffectiveCatalog,
-  objectIdBytes,
-  type DspZone,
-} from './dsp/points.js';
-import { DspValueCache } from './dsp/values.js';
+  SubscriptionManager,
+  planDspSubscriptions,
+  readSubscriptionTiming,
+  WATCHDOG_TICK_MS,
+} from './dsp/discovery/subscriptions.js';
 import {
   DspChangeGate,
   type ChangeItem,
@@ -73,16 +72,6 @@ import {
   type WatchPointSetting,
   type WatchView,
 } from './dsp/discovery/watch.js';
-
-/** Rate for the read-only DSP subscriptions (non-meter points), in ms. */
-const DSP_SUBSCRIBE_RATE_MS = 100;
-/** Default meter subscription rate, used when PISOUND_DSP_METER_MS is unset or invalid. */
-const DSP_METER_RATE_MS_DEFAULT = 500;
-
-function parsePositiveInt(raw: string | undefined, fallback: number): number {
-  const n = raw === undefined ? NaN : Number(raw);
-  return Number.isInteger(n) && n > 0 ? n : fallback;
-}
 
 /**
  * A problem with the input found before anything is proposed or changed.
@@ -160,6 +149,8 @@ export class SoundManager extends EventEmitter {
   private readonly watchStore: WatchStore;
   private readonly watchMaxSubs: number;
   private readonly watchWarnings: string[];
+  private readonly subscriptions: SubscriptionManager;
+  private readonly subscriptionWatchdog: NodeJS.Timeout;
   private readonly injectedCatalog: EffectiveCatalog | undefined;
   private effectiveCatalogPromise: Promise<EffectiveCatalog> | undefined;
 
@@ -243,6 +234,14 @@ export class SoundManager extends EventEmitter {
     } else {
       this.soundweb = new SoundwebSimulator();
     }
+
+    this.subscriptions = new SubscriptionManager({
+      send: (packet) => this.soundweb.send(packet),
+      stale: this.dspCache,
+      timing: readSubscriptionTiming(),
+    });
+    this.subscriptionWatchdog = setInterval(() => this.subscriptions.checkStale(), WATCHDOG_TICK_MS);
+    this.subscriptionWatchdog.unref();
 
     this.dspGate = new DspChangeGate({
       mode: options.dspWriteMode,
@@ -798,6 +797,7 @@ export class SoundManager extends EventEmitter {
       checkBudget(resolveWatch(catalog, canonical), this.watchMaxSubs);
       return canonical;
     });
+    this.applyDspPlan(catalog, next);
     return this.watchViewOf(catalog, next);
   }
 
@@ -820,6 +820,7 @@ export class SoundManager extends EventEmitter {
       checkBudget(resolveWatch(catalog, updated), this.watchMaxSubs);
       return updated;
     });
+    this.applyDspPlan(catalog, next);
     const resolution = resolveWatch(catalog, next);
     const effective = resolution.points.find((p) => p.key === point.key);
     if (!effective) throw new WatchError('unknown_point', `unknown DSP point: ${pointId}`);
@@ -1230,6 +1231,7 @@ export class SoundManager extends EventEmitter {
       clearInterval(this.autoPiTimer);
       this.autoPiTimer = null;
     }
+    clearInterval(this.subscriptionWatchdog);
     this.soundweb.destroy();
     this.removeAllListeners();
   }
@@ -1316,23 +1318,29 @@ export class SoundManager extends EventEmitter {
 
   private setupSoundwebListeners(): void {
     this.soundweb.on('status_change', (status: SoundwebConnectionStatus) => {
+      if (status === 'disconnected') this.subscriptions.onDisconnected();
       this.emit('connection_change', status);
     });
 
-    // When connection is established with live DSP, subscribe to live channel state & mix levels
+    // When connection is established with live DSP, subscribe to live channel state & mix levels,
+    // then to the DSP points the plan wants (the device forgets subscriptions on reconnect).
     this.soundweb.on('connected', () => {
       this.subscribeLiveDspState();
-      this.subscribeDspPoints();
+      this.subscriptions.onConnected();
+      this.refreshDspSubscriptions().catch((err: unknown) => {
+        console.warn(`DSP subscriptions not planned: ${(err as Error).message}`);
+      });
     });
 
     // Two-way synchronization: handle parameter changes arriving from physical DSP (AMX, iPad Mika)
     this.soundweb.on('message', (body: Buffer) => {
       this.handleIncomingLondonDi(body);
-      const point = this.dspCache.applyLondonDiMessage(body);
-      if (point) {
-        const item = this.dspCache.item(point);
-        if (item) this.emit('dsp_value', item);
-      }
+      const hit = this.dspCache.applyAddressedMessage(body);
+      if (!hit) return;
+      this.subscriptions.noteValue(hit.objectAddress, hit.paramId);
+      const point = builtinPointFor(hit.objectAddress, hit.paramId);
+      const item = point ? this.dspCache.item(point) : undefined;
+      if (item) this.emit('dsp_value', item);
     });
 
     if (this.soundweb instanceof SoundwebSimulator) {
@@ -1390,37 +1398,35 @@ export class SoundManager extends EventEmitter {
   }
 
   /**
-   * Read-only subscriptions for every DSP catalog point (raw SUBSCRIBE 0x89 and SUBSCRIBE PERCENT 0x8E).
-   * Meters are subscribed only when PISOUND_DSP_METERS=1, at PISOUND_DSP_METER_MS (default 500 ms),
-   * with raw SUBSCRIBE only. Never sends SET, recall or string packets.
+   * Plans the DSP point subscriptions from the catalog and watch config and sends only the difference
+   * (SUBSCRIBE / UNSUBSCRIBE, see dsp/discovery/subscriptions.ts). Read-only on the DSP.
    */
-  public subscribeDspPoints(): void {
-    // Escape hatch: PISOUND_DSP_READ=0 cuts all DSP read subscriptions (default on).
-    if ((process.env.PISOUND_DSP_READ ?? '1') === '0') return;
+  public async refreshDspSubscriptions(): Promise<void> {
+    const catalog = await this.getEffectiveCatalog();
+    this.applyDspPlan(catalog, await this.watchStore.load());
+  }
 
-    const metersOn = process.env.PISOUND_DSP_METERS === '1';
-    const meterRateMs = parsePositiveInt(process.env.PISOUND_DSP_METER_MS, DSP_METER_RATE_MS_DEFAULT);
-    const seen = new Set<string>();
+  private applyDspPlan(catalog: EffectiveCatalog, config: WatchConfig): void {
+    this.subscriptions.configure(
+      planDspSubscriptions({
+        catalog,
+        resolution: resolveWatch(catalog, config),
+        watchConfigured: this.watchStore.persistent || config.entries.length > 0,
+        readEnabled: (process.env.PISOUND_DSP_READ ?? '1') !== '0',
+        metersOn: process.env.PISOUND_DSP_METERS === '1',
+        meterRateMs: readSubscriptionTiming().meterRateMs,
+      }),
+    );
+  }
 
-    for (const point of DSP_POINTS) {
-      const isMeter = point.kind === 'meter';
-      if (isMeter && !metersOn) continue;
+  /** An SSE client attached: meter points are subscribed while at least one client is attached. */
+  public acquireMeters(): void {
+    this.subscriptions.acquireMeters();
+  }
 
-      const key = `${point.objectAddress}:${point.paramId}`;
-      if (seen.has(key)) continue;
-      seen.add(key);
-
-      const objId = Buffer.from(objectIdBytes(point.objectAddress));
-      if (isMeter) {
-        this.soundweb.send(buildSubscribeStatePacket(point.paramId, meterRateMs, DEFAULT_NODE_ID, objId));
-        continue;
-      }
-      this.soundweb.send(buildSubscribeStatePacket(point.paramId, DSP_SUBSCRIBE_RATE_MS, DEFAULT_NODE_ID, objId));
-      // Router crosspoints (P71, obj 334) are read raw only, to halve the packet count.
-      if (point.objectAddress !== DSP_OBJECTS.routerP71) {
-        this.soundweb.send(buildSubscribePercentPacket(point.paramId, DSP_SUBSCRIBE_RATE_MS, DEFAULT_NODE_ID, objId));
-      }
-    }
+  /** An SSE client detached. Releases beyond the attached count are ignored. */
+  public releaseMeters(): void {
+    this.subscriptions.releaseMeters();
   }
 
   private handleIncomingLondonDi(body: Buffer): void {
