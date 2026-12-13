@@ -35,7 +35,7 @@ import {
 } from './protocol/london-di.js';
 import { SoundwebClient } from './soundweb/client.js';
 import { SoundwebSimulator } from './soundweb/simulator.js';
-import { DSP_OBJECTS, findPoint, loadEffectiveCatalog, type DspZone } from './dsp/points.js';
+import { DSP_OBJECTS, loadEffectiveCatalog, type DspZone } from './dsp/points.js';
 import { DspValueCache, parseValueMessage, rawKeyOf } from './dsp/values.js';
 import {
   buildCatalogTree,
@@ -55,7 +55,9 @@ import { SweepRunner, SweepWaiter, readSweepMax, type SweepIo, type SweepJob } f
 import { buildDriftReport, sha256OfFile, type DriftReport } from './dsp/discovery/drift.js';
 import {
   DspChangeGate,
+  builtinPointSource,
   type ChangeItem,
+  type DspPointSource,
   type DspProposal,
   type DspWriteGateState,
   type DspWriteMode,
@@ -284,6 +286,7 @@ export class SoundManager extends EventEmitter {
         this.emit('gate_change', state);
       },
       getCurrent: (pointId) => this.getDspPointValue(pointId),
+      pointSource: () => this.dspPointSource(),
     });
 
     this.agcGate = new AgcGate({
@@ -1129,11 +1132,27 @@ export class SoundManager extends EventEmitter {
     return this.proposeMixChannel(mixId, channelId, { enabled: newEnabled });
   }
 
+  /**
+   * The catalog and watch config the write gate resolves point ids against (B11). Synchronous: the
+   * routes call primeDspPointSource() first, so both are loaded from the environment before a proposal.
+   */
+  private dspPointSource(): DspPointSource {
+    const catalog = this.injectedCatalog ?? this.loadedCatalog;
+    if (!catalog) return builtinPointSource();
+    return { catalog, watch: this.watchStore.snapshot() };
+  }
+
+  /** Loads the effective catalog and the watch config (both cached after the first call). Throws on an invalid file. */
+  public async primeDspPointSource(): Promise<void> {
+    await this.getEffectiveCatalog();
+    await this.watchStore.load();
+  }
+
   /** Current decoded value of a catalog point from the subscription cache, if known. */
   private getDspPointValue(pointId: string): DspPointValue | undefined {
-    const point = findPoint(pointId);
+    const point = this.dspPointSource().catalog.find(pointId);
     if (!point) return undefined;
-    const value = this.dspCache.item(point)?.value;
+    const value = buildValueItem(point, this.dspCache.getAt(point.objectAddress, point.paramId))?.value;
     return value === null || value === undefined || typeof value === 'string' ? undefined : value;
   }
 

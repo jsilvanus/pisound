@@ -1209,6 +1209,67 @@ paths:
               schema:
                 type: object
 
+  /api/v1/dsp/points/{id}:
+    post:
+      tags: [DSP Write]
+      summary: Propose a value for one editable point (gated)
+      description: >-
+        Generic propose for any point that is editable: label layer editable, watch config editable and a
+        verified editable kind (gain, frequency, mute). The id is a raw key, slug or alias. Nothing is sent;
+        confirm through POST /api/v1/dsp/changes/{id}/confirm. Unlabelled points are zone pa (two confirmations).
+        Out-of-range values: 400 out_of_range. Not editable: 403 not_editable.
+      operationId: proposePointValue
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [value]
+              properties:
+                value:
+                  oneOf:
+                    - type: number
+                    - type: boolean
+      responses:
+        "202":
+          description: Proposal created. Nothing has been sent to the DSP.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  ok:
+                    type: boolean
+                  status:
+                    type: string
+                  proposal:
+                    type: object
+        "400":
+          description: Bad body or out-of-range value
+          content:
+            application/json:
+              schema:
+                type: object
+        "403":
+          description: Write gate off (dsp_write_disabled) or point not editable (not_editable)
+          content:
+            application/json:
+              schema:
+                type: object
+        "404":
+          description: Unknown point id
+          content:
+            application/json:
+              schema:
+                type: object
+
   /api/v1/dsp/sakasti:
     get:
       tags: [DSP Read]

@@ -20,7 +20,7 @@
 import { randomBytes } from 'node:crypto';
 import { mkdir, readFile, rename, unlink, writeFile } from 'node:fs/promises';
 import { dirname } from 'node:path';
-import type { EffectiveCatalog } from './labels.js';
+import type { EffectiveCatalog, EffectivePoint } from './labels.js';
 
 export const WATCH_SCHEMA = 1;
 export const DEFAULT_MAX_SUBS = 800;
@@ -361,6 +361,29 @@ export function checkBudget(resolution: WatchResolution, max: number): void {
   }
 }
 
+/**
+ * The explicit `editable` setting that applies to one point (precedence point > group > object), or
+ * undefined when no entry sets it. Unlike resolveWatch, a missing setting is not false here: the
+ * write gate needs to tell "not set" from "set to false" for the built-in hand catalog (B11).
+ */
+export function explicitEditable(catalog: EffectiveCatalog, config: WatchConfig, point: EffectivePoint): boolean | undefined {
+  const pointKey = `point:${point.key}`;
+  const groupKey = `group:${point.objectAddress}|${point.group}`;
+  const objectKey = `object:${point.objectAddress}`;
+  let fromPoint: boolean | undefined;
+  let fromGroup: boolean | undefined;
+  let fromObject: boolean | undefined;
+  for (const e of config.entries) {
+    if (e.editable === undefined) continue;
+    const c = canonicalTarget(catalog, e.target);
+    if (!c) continue;
+    if (c.key === pointKey) fromPoint = e.editable;
+    else if (c.key === groupKey) fromGroup = e.editable;
+    else if (c.key === objectKey) fromObject = e.editable;
+  }
+  return fromPoint ?? fromGroup ?? fromObject;
+}
+
 /** Editable flag per canonical target, for the admin check. Missing and false are the same. */
 export function editableByTarget(catalog: EffectiveCatalog, config: WatchConfig): Map<string, boolean> {
   const out = new Map<string, boolean>();
@@ -499,6 +522,11 @@ export class WatchStore {
   private queue: Promise<unknown> = Promise.resolve();
 
   constructor(private readonly path: string | undefined) {}
+
+  /** The config as last loaded or saved, or the empty config before the first load. Synchronous, for the write gate. */
+  snapshot(): WatchConfig {
+    return this.config ?? emptyWatchConfig();
+  }
 
   get persistent(): boolean {
     return this.path !== undefined;

@@ -61,6 +61,11 @@ const UNVERIFIED_DECIMAL_SCALE = 10000;
 
 const EDITABLE_KINDS: ReadonlySet<DiscoveryKind> = new Set<DiscoveryKind>(['gain', 'mute', 'frequency']);
 
+/** True only for a verified kind with a safe encoder (gain, mute, frequency). The write gate uses this (B11). */
+export function isEditableKind(kind: DiscoveryKind, verified: boolean): boolean {
+  return verified && EDITABLE_KINDS.has(kind);
+}
+
 function isZeroOneRange(opts: ClassOptions): boolean {
   return (opts.min ?? 0) === 0 && (opts.max ?? 1) === 1;
 }
@@ -73,7 +78,7 @@ export function classify(classId: number, name: string, opts: ClassOptions = {})
     unit,
     verified,
     subscribable,
-    editable: verified && EDITABLE_KINDS.has(kind),
+    editable: isEditableKind(kind, verified),
   });
 
   switch (classId) {
@@ -198,6 +203,20 @@ export function codecFor(cls: ParamClass, opts: ClassOptions & { valueStrings?: 
       // delay, width, time, bitmask and raw: the raw integer is shown as it is.
       return { cls, decode: (raw) => ({ value: raw, unit: null }), encode: () => null };
   }
+}
+
+/**
+ * Raw value for an editable kind, or null when the value is not encodable: not an editable kind,
+ * out of the codec's range, or outside the design's min/max. The write gate maps null to out_of_range.
+ */
+export function encodeEditable(
+  kind: DiscoveryKind,
+  verified: boolean,
+  value: DisplayValue,
+  opts: ClassOptions = {},
+): number | null {
+  const cls: ParamClass = { classId: -1, kind, unit: null, verified, subscribable: true, editable: isEditableKind(kind, verified) };
+  return codecFor(cls, opts).encode(value);
 }
 
 /** Convenience: classify and build the codec in one call. */
