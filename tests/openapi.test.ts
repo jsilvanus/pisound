@@ -9,10 +9,10 @@ import { SoundManager } from '../src/manager.js';
 const OPENAPI_FILE = resolve(dirname(fileURLToPath(import.meta.url)), '..', 'docs', 'openapi.json');
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const OPENAPI_YAML_FILE = resolve(REPO_ROOT, 'openapi.yaml');
-/** DSP read, watch, sweep, drift and catalog routes: the ones openapi.yaml must document (B10). */
-const YAML_DSP_PREFIXES = ['/api/v1/dsp/watch', '/api/v1/dsp/sweep', '/api/v1/dsp/drift', '/api/v1/dsp/catalog', '/api/v1/dsp/values'];
+/** DSP read, watch, sweep, drift, catalog and meter lease routes: the ones openapi.yaml must document (B10, B16). */
+const YAML_DSP_PREFIXES = ['/api/v1/dsp/watch', '/api/v1/dsp/sweep', '/api/v1/dsp/drift', '/api/v1/dsp/catalog', '/api/v1/dsp/values', '/api/v1/dsp/meters'];
 const HTTP_METHODS = ['get', 'post', 'put', 'delete', 'patch'];
-const KNOWN_TAGS = new Set(['core', 'mics', 'mixes', 'presets', 'dsp-read', 'dsp-write', 'dsp-watch', 'dsp-sweep']);
+const KNOWN_TAGS = new Set(['core', 'mics', 'mixes', 'presets', 'dsp-read', 'dsp-write', 'dsp-watch', 'dsp-sweep', 'dsp-meters']);
 
 /** Fastify ':param' pattern to OpenAPI '{param}'. */
 const toOpenApiPath = (path: string): string => path.replace(/:([A-Za-z_][A-Za-z0-9_]*)/g, '{$1}');
@@ -130,7 +130,7 @@ function yamlOperations(text: string): Map<string, string> {
   return ops;
 }
 
-test('openapi.yaml: watch, sweep, drift, catalog and values routes are documented with the same operationIds as the JSON', async () => {
+test('openapi.yaml: watch, sweep, drift, catalog, values and meter lease routes are documented with the same operationIds as the JSON', async () => {
   const manager = new SoundManager({ mode: 'simulation', enableAutoPiLoop: false });
   const { app, routes, stop } = createServer({ manager, enableTelemetry: false });
   try {
@@ -141,7 +141,7 @@ test('openapi.yaml: watch, sweep, drift, catalog and values routes are documente
     const scoped = routes
       .map((r) => `${r.method} ${toOpenApiPath(r.path)}`)
       .filter((op) => YAML_DSP_PREFIXES.some((prefix) => op.split(' ')[1]!.startsWith(prefix)));
-    assert.equal(scoped.length, 9, 'watch (3), sweep (2), drift (1), catalog (2) and values (1) routes');
+    assert.equal(scoped.length, 12, 'watch (3), sweep (2), drift (1), catalog (2), values (1) and meter lease (3) routes');
 
     const missing = scoped.filter((op) => !yaml.has(op));
     assert.deepEqual(missing, [], 'routes missing from openapi.yaml');

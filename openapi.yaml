@@ -36,6 +36,8 @@ tags:
     description: Watch config (visible, subscribe, rate, editable per point). Stores configuration only; changing editable needs X-Pisound-Role admin
   - name: DSP Sweep
     description: One-shot sweep read. Sends SUBSCRIBE and UNSUBSCRIBE only, batch by batch, and fills the value cache (source sweep). One sweep at a time.
+  - name: DSP Meters
+    description: Meter leases. Meter points are subscribed while a live lease exists; an SSE stream takes none. Leases last 5 s to 120 s and expire unless renewed.
 
 paths:
   /health:
@@ -1556,6 +1558,77 @@ paths:
         "404":
           description: "unknown_sweep: no such job, or pruned"
 
+  /api/v1/dsp/meters/lease:
+    post:
+      tags: [DSP Meters]
+      summary: Create a meter lease, or renew one
+      operationId: createOrRenewMeterLease
+      description: Without leaseId creates a lease (201); with leaseId renews that live lease (200). ttlMs is clamped to 5000..120000 (default PISOUND_DSP_METER_LEASE_MS, 30000). An unrenewed lease expires and releases its meters within the ttl (plus at most one second). At most 8 live leases; more is 409 too_many_leases.
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                leaseId: {type: string}
+                ttlMs: {type: number}
+      responses:
+        "201":
+          description: Lease created
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/MeterLease"}
+        "200":
+          description: Lease renewed (leaseId given)
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/MeterLease"}
+        "400":
+          description: bad_ttl or bad_lease
+        "404":
+          description: unknown_lease (not a live lease)
+        "409":
+          description: too_many_leases (8 live leases already)
+    get:
+      tags: [DSP Meters]
+      summary: Meter lease status
+      operationId: getMeterLeaseStatus
+      description: Read only. Live lease count, the cap, the default and bounds of ttlMs, and the soonest expiry (null when none). Lease ids are not listed.
+      responses:
+        "200":
+          description: Status
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [active, max, defaultTtlMs, minTtlMs, maxTtlMs, soonestExpiresAt]
+                properties:
+                  active: {type: integer, minimum: 0}
+                  max: {type: integer, const: 8}
+                  defaultTtlMs: {type: integer}
+                  minTtlMs: {type: integer, const: 5000}
+                  maxTtlMs: {type: integer, const: 120000}
+                  soonestExpiresAt: {type: [string, "null"], format: date-time}
+
+  /api/v1/dsp/meters/lease/{leaseId}:
+    delete:
+      tags: [DSP Meters]
+      summary: Release a meter lease now
+      operationId: releaseMeterLease
+      description: Releases the lease and its meter watcher at once. Sends UNSUBSCRIBE only.
+      parameters:
+        - name: leaseId
+          in: path
+          required: true
+          schema: {type: string}
+      responses:
+        "200":
+          description: Released
+        "404":
+          description: unknown_lease (not a live lease)
+
   /api/v1/dsp/watch:
     get:
       tags: [DSP Watch]
@@ -1787,6 +1860,13 @@ paths:
 
 components:
   schemas:
+    MeterLease:
+      type: object
+      required: [leaseId, expiresAt, ttlMs]
+      properties:
+        leaseId: {type: string, format: uuid}
+        expiresAt: {type: string, format: date-time}
+        ttlMs: {type: integer, minimum: 5000, maximum: 120000}
     CatalogPoint:
       type: object
       required: [id, key, slug, aliases, label, objectAddress, objectName, paramId, group, name, kind, unit, zone, editable, subscribable, visible, subscribe, rateMs]

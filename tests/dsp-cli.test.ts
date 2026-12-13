@@ -24,6 +24,9 @@ interface Fake {
   url: string;
   sweepBodies: unknown[];
   eventStreams: number;
+  /** Meter leases created (POST) and released (DELETE) through the lease route. */
+  leasesCreated: number;
+  leasesReleased: number;
   send(event: string, data: unknown): void;
   close(): Promise<void>;
 }
@@ -47,6 +50,8 @@ async function startFake(): Promise<Fake> {
     url: '',
     sweepBodies,
     eventStreams: 0,
+    leasesCreated: 0,
+    leasesReleased: 0,
     send(event, data) {
       for (const res of streams) res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
     },
@@ -86,6 +91,24 @@ async function startFake(): Promise<Fake> {
         unconfirmed: ['o260.p301'],
         skipped: { managed: 0, notSubscribable: 0 },
       });
+    }
+    if (req.method === 'POST' && url.pathname === '/api/v1/dsp/meters/lease') {
+      fake.leasesCreated += 1;
+      return json(res, 201, { leaseId: `lease-${fake.leasesCreated}`, expiresAt: AT, ttlMs: 30000 });
+    }
+    if (req.method === 'GET' && url.pathname === '/api/v1/dsp/meters/lease') {
+      return json(res, 200, {
+        active: fake.leasesCreated - fake.leasesReleased,
+        max: 8,
+        defaultTtlMs: 30000,
+        minTtlMs: 5000,
+        maxTtlMs: 120000,
+        soonestExpiresAt: fake.leasesCreated > fake.leasesReleased ? AT : null,
+      });
+    }
+    if (req.method === 'DELETE' && url.pathname.startsWith('/api/v1/dsp/meters/lease/')) {
+      fake.leasesReleased += 1;
+      return json(res, 200, { released: url.pathname.split('/').pop() });
     }
     if (req.method === 'GET' && url.pathname === '/api/v1/events') {
       fake.eventStreams += 1;
@@ -282,16 +305,40 @@ test('dsp watch --meters: meter points appear only with --meters', async () => {
     if (plain.child.exitCode === null) plain.child.kill('SIGKILL');
   }
 
+  assert.equal(fake.leasesCreated, 0, 'a watch without --meters takes no meter lease');
+
   const meters = runCli(fake, ['dsp', 'watch', '--meters']);
   try {
     await waitFor(() => meters.stdout().includes('Card level'), 'the meter row');
     assert.match(meters.stdout(), /-4\.00/);
+    assert.equal(fake.leasesCreated, 1, '--meters takes one meter lease');
     meters.child.kill('SIGINT');
     assert.equal(await meters.exit, 0);
+    assert.equal(fake.leasesReleased, 1, 'Ctrl-C releases the lease before exiting');
   } finally {
     if (meters.child.exitCode === null) meters.child.kill('SIGKILL');
     await fake.close();
   }
+});
+
+test('dsp meters: holds a lease until Ctrl-C; status reads the leases without taking one', async () => {
+  const fake = await startFake();
+  const hold = runCli(fake, ['dsp', 'meters']);
+  try {
+    await waitFor(() => hold.stdout().includes('Meter lease held'), 'the lease');
+    assert.equal(fake.leasesCreated, 1);
+    hold.child.kill('SIGINT');
+    assert.equal(await hold.exit, 0);
+    assert.equal(fake.leasesReleased, 1, 'Ctrl-C releases the lease');
+  } finally {
+    if (hold.child.exitCode === null) hold.child.kill('SIGKILL');
+  }
+
+  const status = runCli(fake, ['dsp', 'meters', 'status']);
+  assert.equal(await status.exit, 0);
+  assert.match(status.stdout(), /Meter leases: 0 of 8 live/);
+  assert.equal(fake.leasesCreated, 1, 'status takes no lease');
+  await fake.close();
 });
 
 test('SseParser: messages split across chunks, CRLF and comments', () => {

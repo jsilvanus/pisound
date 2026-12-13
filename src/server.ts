@@ -6,6 +6,7 @@ import { ManagerInputError, SoundManager } from './manager.js';
 import { DspGateError, type ChangeItem, type DspGateErrorCode, type DspProposal } from './dsp/gate.js';
 import { AgcGateError } from './dsp/agc-gate.js';
 import { WatchError, type WatchErrorCode } from './dsp/discovery/watch.js';
+import { MeterLeaseError } from './dsp/discovery/meter-leases.js';
 import { SweepError } from './dsp/discovery/sweep.js';
 import type { DspZone } from './dsp/points.js';
 import {
@@ -112,6 +113,14 @@ function replySweepError(reply: FastifyReply, err: unknown) {
   }
   const message = err instanceof Error ? err.message : String(err);
   return reply.status(500).send({ error: 'sweep_failed', message });
+}
+
+function replyMeterLeaseError(reply: FastifyReply, err: unknown) {
+  if (err instanceof MeterLeaseError) {
+    return reply.status(err.status).send({ error: err.code, message: err.message });
+  }
+  const message = err instanceof Error ? err.message : String(err);
+  return reply.status(500).send({ error: 'meter_lease_failed', message });
 }
 
 function replyGateError(reply: FastifyReply, err: unknown) {
@@ -594,6 +603,35 @@ export function createServer(options: ServerOptions = {}): {
     return manager.getDspDrift({ objectAddress });
   });
 
+  // 17h. Meter leases (B16). Meter points are subscribed only while a live lease exists; an SSE stream
+  // holds none. POST without leaseId creates a lease (201); POST with leaseId renews it (200). A lease
+  // that was not renewed within its ttl expires and releases its meters. Sends SUBSCRIBE / UNSUBSCRIBE only.
+  app.post<{ Body: unknown }>('/api/v1/dsp/meters/lease', async (req, reply) => {
+    const body = (req.body && typeof req.body === 'object' ? req.body : {}) as { leaseId?: unknown; ttlMs?: unknown };
+    try {
+      if (body.leaseId === undefined) {
+        return reply.status(201).send(manager.createMeterLease(body.ttlMs));
+      }
+      if (typeof body.leaseId !== 'string') {
+        return reply.status(400).send({ error: 'bad_lease', message: 'leaseId must be a string' });
+      }
+      return manager.renewMeterLease(body.leaseId, body.ttlMs);
+    } catch (err: unknown) {
+      return replyMeterLeaseError(reply, err);
+    }
+  });
+
+  app.get('/api/v1/dsp/meters/lease', async () => manager.getMeterLeaseStatus());
+
+  app.delete<{ Params: { leaseId: string } }>('/api/v1/dsp/meters/lease/:leaseId', async (req, reply) => {
+    try {
+      manager.releaseMeterLease(req.params.leaseId);
+      return { released: req.params.leaseId };
+    } catch (err: unknown) {
+      return replyMeterLeaseError(reply, err);
+    }
+  });
+
   // 18. Multi-mix management: List all configured mixes and master levels
   app.get('/api/v1/mixes', async () => {
     return {
@@ -692,9 +730,7 @@ export function createServer(options: ServerOptions = {}): {
       reply.raw.write(`event: agc_gate_change\ndata: ${JSON.stringify(state)}\n\n`);
     };
 
-    // A watching client keeps the meter points subscribed (B7 refcount); released on close below.
-    manager.acquireMeters();
-
+    // The stream does not hold meters: a client that wants them takes a lease (POST /api/v1/dsp/meters/lease).
     manager.on('mic_change', onMicChange);
     manager.on('preset_change', onPresetChange);
     manager.on('bulk_change', onBulkChange);
@@ -713,7 +749,6 @@ export function createServer(options: ServerOptions = {}): {
       manager.off('dsp_value', onDspValue);
       manager.off('gate_change', onGateChange);
       manager.off('agc_gate_change', onAgcGateChange);
-      manager.releaseMeters();
     });
   });
 
