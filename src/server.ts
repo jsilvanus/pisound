@@ -5,6 +5,7 @@ import fastify, { type FastifyInstance, type FastifyReply } from 'fastify';
 import { ManagerInputError, SoundManager } from './manager.js';
 import { DspGateError, type ChangeItem, type DspGateErrorCode, type DspProposal } from './dsp/gate.js';
 import { AgcGateError } from './dsp/agc-gate.js';
+import { WatchError, type WatchErrorCode } from './dsp/discovery/watch.js';
 import type { DspZone } from './dsp/points.js';
 import {
   DspSetError,
@@ -81,6 +82,27 @@ const GATE_HTTP_STATUS: Record<DspGateErrorCode, number> = {
   send_failed: 500,
 };
 
+/** HTTP status for each watch config error code. */
+const WATCH_HTTP_STATUS: Record<WatchErrorCode, number> = {
+  bad_watch: 400,
+  bad_patch: 400,
+  unknown_target: 400,
+  duplicate_target: 400,
+  unknown_point: 404,
+  admin_required: 403,
+  subscription_budget_exceeded: 409,
+};
+
+function replyWatchError(reply: FastifyReply, err: unknown) {
+  if (err instanceof WatchError) {
+    return reply
+      .status(WATCH_HTTP_STATUS[err.code])
+      .send({ error: err.code, message: err.message, ...(err.details ?? {}) });
+  }
+  const message = err instanceof Error ? err.message : String(err);
+  return reply.status(500).send({ error: 'watch_failed', message });
+}
+
 function replyGateError(reply: FastifyReply, err: unknown) {
   if (err instanceof DspGateError) {
     return reply.status(GATE_HTTP_STATUS[err.code]).send({ error: err.code, message: err.message });
@@ -131,8 +153,8 @@ export function createServer(options: ServerOptions = {}): {
   // CORS headers
   app.addHook('onRequest', async (req, reply) => {
     reply.header('Access-Control-Allow-Origin', '*');
-    reply.header('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS');
-    reply.header('Access-Control-Allow-Headers', 'Content-Type, Authorization');
+    reply.header('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS');
+    reply.header('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-Pisound-Role');
     if (req.method === 'OPTIONS') {
       return reply.status(204).send();
     }
@@ -467,6 +489,37 @@ export function createServer(options: ServerOptions = {}): {
   app.get('/api/v1/dsp/sakasti', async () => buildSakastiView(manager.getDspCache()));
 
   app.get('/api/v1/dsp/inputs/video', async () => buildVideoInputsView(manager.getDspCache()));
+
+  // 17e. Watch config (B6): which points are visible, subscribed, rated and editable. Stores config only;
+  // it does not change what is subscribed (B7). Changing `editable` needs header X-Pisound-Role: admin.
+  const roleOf = (req: { headers: Record<string, string | string[] | undefined> }): string | undefined => {
+    const v = req.headers['x-pisound-role'];
+    return typeof v === 'string' ? v : undefined;
+  };
+
+  app.get('/api/v1/dsp/watch', async (_req, reply) => {
+    try {
+      return await manager.getWatch();
+    } catch (err: unknown) {
+      return replyWatchError(reply, err);
+    }
+  });
+
+  app.put<{ Body: unknown }>('/api/v1/dsp/watch', async (req, reply) => {
+    try {
+      return await manager.setWatch(req.body, { role: roleOf(req) });
+    } catch (err: unknown) {
+      return replyWatchError(reply, err);
+    }
+  });
+
+  app.patch<{ Params: { target: string }; Body: unknown }>('/api/v1/dsp/watch/:target', async (req, reply) => {
+    try {
+      return await manager.patchWatch(req.params.target, req.body, { role: roleOf(req) });
+    } catch (err: unknown) {
+      return replyWatchError(reply, err);
+    }
+  });
 
   // 18. Multi-mix management: List all configured mixes and master levels
   app.get('/api/v1/mixes', async () => {

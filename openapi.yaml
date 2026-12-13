@@ -32,6 +32,8 @@ tags:
     description: Read-only DSP views from the value cache
   - name: DSP Write
     description: DSP change gate, proposals and confirmation
+  - name: DSP Watch
+    description: Watch config (visible, subscribe, rate, editable per point). Stores configuration only; changing editable needs X-Pisound-Role admin
 
 paths:
   /health:
@@ -1158,6 +1160,179 @@ paths:
           description: Connected to event stream
           content:
             text/event-stream: {}
+
+  /api/v1/dsp/watch:
+    get:
+      tags: [DSP Watch]
+      summary: Get watch config and its resolution
+      operationId: getDspWatch
+      description: Stored entries, the effective setting of every visible, subscribed or editable point, and the subscription budget. Reads only.
+      responses:
+        "200":
+          description: Watch view
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  schemaVersion: {type: integer}
+                  entries: {type: array, items: {type: object}}
+                  persistent: {type: boolean}
+                  catalog: {type: string, enum: [generated, builtin]}
+                  budget:
+                    type: object
+                    properties:
+                      max: {type: integer}
+                      used: {type: integer}
+                  points: {type: array, items: {type: object}}
+                  warnings: {type: array, items: {type: string}}
+
+    put:
+      tags: [DSP Watch]
+      summary: Replace the watch config
+      operationId: setDspWatch
+      description: Validates the whole config and saves it atomically to PISOUND_DSP_WATCH_PATH. Changing any editable value needs header X-Pisound-Role admin. Refused with 409 when the subscribe count would exceed PISOUND_DSP_MAX_SUBS. Nothing changes on the DSP.
+      parameters:
+        - name: x-pisound-role
+          in: header
+          required: false
+          schema: {type: string}
+          description: Set to admin to change editable. Any other value or none is refused with 403 admin_required.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [entries]
+              additionalProperties: false
+              properties:
+                schemaVersion: {type: integer, enum: [1]}
+                entries:
+                  type: array
+                  items:
+                    type: object
+                    required: [target]
+                    properties:
+                      target:
+                        type: object
+                        description: Exactly one of point, object or group.
+                        properties:
+                          point: {type: string, description: Point id (raw key, slug or alias)}
+                          object: {type: integer, minimum: 0, maximum: 16777215}
+                          group:
+                            type: object
+                            required: [object, group]
+                            properties:
+                              object: {type: integer, minimum: 0, maximum: 16777215}
+                              group: {type: string}
+                      visible: {type: boolean}
+                      subscribe: {type: boolean}
+                      rateMs: {type: integer, minimum: 10, maximum: 60000}
+                      editable: {type: boolean}
+      responses:
+        "200":
+          description: Watch view after the change
+          content:
+            application/json:
+              schema:
+                type: object
+        "400":
+          description: Bad config, unknown target or duplicate target
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "403":
+          description: admin_required
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "409":
+          description: subscription_budget_exceeded (used and max are in the body)
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  error: {type: string, enum: [subscription_budget_exceeded]}
+                  message: {type: string}
+                  used: {type: integer}
+                  max: {type: integer}
+
+  /api/v1/dsp/watch/{target}:
+    patch:
+      tags: [DSP Watch]
+      summary: Change the watch entry of one point
+      operationId: patchDspWatchPoint
+      description: The path value is the url-encoded point id (raw key, slug or alias). Fields left out keep their value; null clears a field. Changing editable needs X-Pisound-Role admin.
+      parameters:
+        - name: target
+          in: path
+          required: true
+          schema: {type: string}
+          description: Url-encoded point id, e.g. o260.p300
+        - name: x-pisound-role
+          in: header
+          required: false
+          schema: {type: string}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              minProperties: 1
+              additionalProperties: false
+              properties:
+                visible: {type: [boolean, "null"]}
+                subscribe: {type: [boolean, "null"]}
+                rateMs: {type: [integer, "null"], minimum: 10, maximum: 60000}
+                editable: {type: [boolean, "null"]}
+      responses:
+        "200":
+          description: Stored entry and effective setting of the point
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  target:
+                    type: object
+                    properties:
+                      point: {type: string}
+                  entry: {type: [object, "null"]}
+                  effective: {type: object}
+                  budget:
+                    type: object
+                    properties:
+                      max: {type: integer}
+                      used: {type: integer}
+        "400":
+          description: Bad patch
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "403":
+          description: admin_required
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "404":
+          description: unknown_point
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "409":
+          description: subscription_budget_exceeded
+          content:
+            application/json:
+              schema:
+                type: object
 
 components:
   schemas:

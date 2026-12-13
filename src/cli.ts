@@ -24,6 +24,7 @@ import type {
 } from './dsp/views.js';
 import { importDesignXml } from './dsp/discovery/design-import.js';
 import { buildCatalog, saveCatalog } from './dsp/discovery/catalog.js';
+import type { WatchPointSetting, WatchView } from './dsp/discovery/watch.js';
 
 const API_BASE = process.env.PISOUND_API_URL || 'http://127.0.0.1:3105';
 
@@ -279,11 +280,143 @@ async function runDspImport(args: string[]): Promise<void> {
   console.log(`Wrote ${out}`);
 }
 
+function printWatchView(v: WatchView): void {
+  console.log(`\x1b[1mDSP watch config\x1b[0m (catalog: ${v.catalog}, ${v.persistent ? 'saved' : 'in memory only'})`);
+  console.log(`  entries:            ${v.entries.length}`);
+  console.log(`  subscribe budget:   ${v.budget.used}/${v.budget.max}`);
+  if (v.points.length === 0) console.log('  no point is visible, subscribed or editable');
+  for (const p of v.points) {
+    const vis = p.visible ? 'visible' : 'hidden ';
+    const sub = p.subscribe ? `sub ${p.rateMs}ms`.padEnd(12) : ''.padEnd(12);
+    const edit = p.editable ? 'editable' : '';
+    console.log(`  ${p.id.padEnd(40)} ${vis}  ${sub}  ${edit.padEnd(8)}  ${p.key}`);
+  }
+  for (const w of v.warnings) console.log(`\x1b[33mwarning:\x1b[0m ${w}`);
+}
+
+function printWatchPoint(p: WatchPointSetting, budget: { used: number; max: number }): void {
+  console.log(`\x1b[1m${p.id}\x1b[0m (${p.key})`);
+  console.log(`  visible:   ${p.visible}`);
+  console.log(`  subscribe: ${p.subscribe}${p.subscribe ? ` at ${p.rateMs} ms` : ''}`);
+  console.log(`  editable:  ${p.editable}`);
+  console.log(`  budget:    ${budget.used}/${budget.max}`);
+}
+
+/**
+ * `pisound dsp watch-config [get]` shows the config. `set <point> [--visible on|off|unset]
+ * [--subscribe ...] [--rate ms] [--editable ...] [--role admin]` changes one point.
+ * `set --file <json> [--role admin]` replaces the whole config from a JSON file.
+ * Changing editable needs --role admin. Subscriptions are not changed here (B7).
+ */
+async function runDspWatchConfig(args: string[]): Promise<void> {
+  const usage = [
+    'Usage: pisound dsp watch-config [get]',
+    '       pisound dsp watch-config set <pointId> [--visible on|off|unset] [--subscribe on|off|unset]',
+    '                                              [--rate ms|unset] [--editable on|off|unset] [--role admin]',
+    '       pisound dsp watch-config set --file <entries.json> [--role admin]',
+  ].join('\n');
+  const sub = args[0];
+  if (sub === undefined || sub === 'get') {
+    if (args.length > 1) {
+      console.error(usage);
+      process.exit(1);
+    }
+    printWatchView(await fetchJson<WatchView>('/api/v1/dsp/watch'));
+    return;
+  }
+  if (sub !== 'set') {
+    console.error(usage);
+    process.exit(1);
+  }
+
+  const flags: Record<string, string> = {};
+  let pointId: string | undefined;
+  const rest = args.slice(1);
+  for (let i = 0; i < rest.length; i++) {
+    const a = rest[i] ?? '';
+    if (a.startsWith('--')) {
+      const v = rest[i + 1];
+      if (!v || v.startsWith('--')) {
+        console.error(usage);
+        process.exit(1);
+      }
+      flags[a.slice(2)] = v;
+      i++;
+    } else if (pointId === undefined) {
+      pointId = a;
+    } else {
+      console.error(usage);
+      process.exit(1);
+    }
+  }
+  const allowed = ['visible', 'subscribe', 'rate', 'editable', 'role', 'file'];
+  if (Object.keys(flags).some((k) => !allowed.includes(k))) {
+    console.error(usage);
+    process.exit(1);
+  }
+  const headers: Record<string, string> = flags.role !== undefined ? { 'x-pisound-role': flags.role } : {};
+
+  if (flags.file !== undefined) {
+    if (pointId !== undefined || flags.visible || flags.subscribe || flags.rate || flags.editable) {
+      console.error('Use either <pointId> with flags, or --file, not both.');
+      process.exit(1);
+    }
+    const parsed: unknown = JSON.parse(await readFile(flags.file, 'utf8'));
+    const body = Array.isArray(parsed) ? { entries: parsed } : parsed;
+    printWatchView(
+      await fetchJson<WatchView>('/api/v1/dsp/watch', { method: 'PUT', body: JSON.stringify(body), headers }),
+    );
+    return;
+  }
+
+  if (pointId === undefined) {
+    console.error(usage);
+    process.exit(1);
+  }
+  const patch: Record<string, boolean | number | null> = {};
+  const tristate = (name: 'visible' | 'subscribe' | 'editable'): void => {
+    const v = flags[name];
+    if (v === undefined) return;
+    if (v === 'on') patch[name] = true;
+    else if (v === 'off') patch[name] = false;
+    else if (v === 'unset') patch[name] = null;
+    else {
+      console.error(`--${name} takes on, off or unset`);
+      process.exit(1);
+    }
+  };
+  tristate('visible');
+  tristate('subscribe');
+  tristate('editable');
+  if (flags.rate !== undefined) {
+    if (flags.rate === 'unset') patch.rateMs = null;
+    else if (/^\d+$/.test(flags.rate)) patch.rateMs = Number(flags.rate);
+    else {
+      console.error('--rate takes milliseconds or unset');
+      process.exit(1);
+    }
+  }
+  if (Object.keys(patch).length === 0) {
+    console.error(usage);
+    process.exit(1);
+  }
+  const res = await fetchJson<{ effective: WatchPointSetting; budget: { used: number; max: number } }>(
+    `/api/v1/dsp/watch/${encodeURIComponent(pointId)}`,
+    { method: 'PATCH', body: JSON.stringify(patch), headers },
+  );
+  printWatchPoint(res.effective, res.budget);
+}
+
 async function runDspCommand(args: string[]): Promise<void> {
   const sub = args[0];
 
   if (sub === 'import') {
     await runDspImport(args.slice(1));
+    return;
+  }
+
+  if (sub === 'watch-config') {
+    await runDspWatchConfig(args.slice(1));
     return;
   }
 
@@ -550,7 +683,7 @@ async function runDspCommand(args: string[]): Promise<void> {
   }
 
   console.error(
-    `Usage: pisound dsp <import <design.device> [--out path] | points [--zone z] [--writable] | values | router | outputs | sakasti | video | set | router-set | sakasti-set | video-set | confirm | changes | gate [off|confirm]>`,
+    `Usage: pisound dsp <import <design.device> [--out path] | points [--zone z] [--writable] | values | router | outputs | sakasti | video | set | router-set | sakasti-set | video-set | confirm | changes | gate [off|confirm] | watch-config [get|set ...]>`,
   );
   process.exit(1);
 }
@@ -962,6 +1095,11 @@ Usage:
   pisound dsp confirm <changeId> --step 1|2 [--hash h]
                                            Confirm a proposal. PA changes need step 1, then step 2 with --hash
   pisound dsp changes                      List proposals and the audit log
+  pisound dsp watch-config [get]           Show the watch config: visible, subscribed and editable points, budget
+  pisound dsp watch-config set <pointId> [--visible on|off|unset] [--subscribe on|off|unset] [--rate ms|unset] [--editable on|off|unset] [--role admin]
+                                           Change one point's watch entry. --editable needs --role admin
+  pisound dsp watch-config set --file <entries.json> [--role admin]
+                                           Replace the whole watch config from a JSON file
 `);
 }
 

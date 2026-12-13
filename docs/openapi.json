@@ -22,7 +22,8 @@
     { "name": "mixes", "description": "Audio mixes (sali, striimi, webradio) and channel sends. Master and channel writes are proposals through the DSP write gate (202)." },
     { "name": "presets", "description": "Routing presets and reset. Zone pa: proposed, then confirmed through the gate." },
     { "name": "dsp-read", "description": "Read-only DSP views from the value cache and the point catalog. Never sends to the DSP." },
-    { "name": "dsp-write", "description": "DSP change gate: proposals, confirmation, the audit log and the soft layer (GET/PUT /api/v1/dsp/gate). Hard layer is PISOUND_DSP_WRITE (env)." }
+    { "name": "dsp-write", "description": "DSP change gate: proposals, confirmation, the audit log and the soft layer (GET/PUT /api/v1/dsp/gate). Hard layer is PISOUND_DSP_WRITE (env)." },
+    {"name": "dsp-watch", "description": "Watch config: which DSP points are visible, subscribed, rated and editable (GET/PUT /api/v1/dsp/watch, PATCH /api/v1/dsp/watch/{target}). Stores configuration only; subscriptions follow in B7. Changing editable needs X-Pisound-Role: admin."}
   ],
   "paths": {
     "/health": {
@@ -950,6 +951,130 @@
           "403": { "$ref": "#/components/responses/DspWriteDisabled" }
         }
       }
+    },
+    "/api/v1/dsp/watch": {
+      "get": {
+        "tags": [
+          "dsp-watch"
+        ],
+        "operationId": "getDspWatch",
+        "summary": "Watch config and its resolution",
+        "description": "Stored entries, the effective setting of every point that is visible, subscribed or editable, and the subscription budget. Reads only: nothing is sent to the DSP.",
+        "responses": {
+          "200": {
+            "description": "Watch view",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WatchView"
+                }
+              }
+            }
+          }
+        }
+      },
+      "put": {
+        "tags": [
+          "dsp-watch"
+        ],
+        "operationId": "setDspWatch",
+        "summary": "Replace the watch config",
+        "description": "Validates the whole config, stores point targets as raw keys and saves atomically to PISOUND_DSP_WATCH_PATH. Changing any editable value needs header X-Pisound-Role: admin. Refused with 409 when the subscribe count would exceed PISOUND_DSP_MAX_SUBS. Nothing changes on the DSP: subscriptions follow in B7.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/PisoundRole"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/WatchConfigBody"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Watch view after the change",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WatchView"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "403": {
+            "$ref": "#/components/responses/AdminRequired"
+          },
+          "409": {
+            "$ref": "#/components/responses/SubscriptionBudgetExceeded"
+          }
+        }
+      }
+    },
+    "/api/v1/dsp/watch/{target}": {
+      "patch": {
+        "tags": [
+          "dsp-watch"
+        ],
+        "operationId": "patchDspWatchPoint",
+        "summary": "Change the watch entry of one point",
+        "description": "The path value is the url-encoded point id: raw key, slug or alias. Fields left out keep their value; null clears a field. Changing editable needs header X-Pisound-Role: admin.",
+        "parameters": [
+          {
+            "name": "target",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Url-encoded point id: raw key (o260.p300), slug or alias."
+          },
+          {
+            "$ref": "#/components/parameters/PisoundRole"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/WatchPatch"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Stored entry and effective setting of the point",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WatchPointResult"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "403": {
+            "$ref": "#/components/responses/AdminRequired"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/SubscriptionBudgetExceeded"
+          }
+        }
+      }
     }
   },
   "components": {
@@ -957,7 +1082,16 @@
       "MicId": { "name": "id", "in": "path", "required": true, "schema": { "type": "string" }, "description": "Channel id, e.g. kapula1, madonna3, wired4." },
       "Group": { "name": "group", "in": "path", "required": true, "schema": { "$ref": "#/components/schemas/MicGroupAction" } },
       "MixId": { "name": "mixId", "in": "path", "required": true, "schema": { "type": "string" }, "description": "Mix id: sali, striimi or webradio." },
-      "ChannelId": { "name": "channelId", "in": "path", "required": true, "schema": { "type": "string" }, "description": "Channel id, e.g. kapula1, madonna3, wired4." }
+      "ChannelId": { "name": "channelId", "in": "path", "required": true, "schema": { "type": "string" }, "description": "Channel id, e.g. kapula1, madonna3, wired4." },
+      "PisoundRole": {
+        "name": "x-pisound-role",
+        "in": "header",
+        "required": false,
+        "schema": {
+          "type": "string"
+        },
+        "description": "Set to admin to change editable. Any other value, or none, is refused with 403 admin_required."
+      }
     },
     "responses": {
       "HardGateOff": {
@@ -974,6 +1108,49 @@
         "description": "Bad request: missing or wrong field, unknown value or bad body",
         "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } }
       },
+      "AdminRequired": {
+        "description": "admin_required: changing editable needs header X-Pisound-Role: admin.",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Error"
+            }
+          }
+        }
+      },
+      "SubscriptionBudgetExceeded": {
+        "description": "subscription_budget_exceeded: the subscribe count would exceed PISOUND_DSP_MAX_SUBS. The body also gives used and max.",
+        "content": {
+          "application/json": {
+            "schema": {
+              "type": "object",
+              "required": [
+                "error",
+                "message",
+                "used",
+                "max"
+              ],
+              "properties": {
+                "error": {
+                  "type": "string",
+                  "enum": [
+                    "subscription_budget_exceeded"
+                  ]
+                },
+                "message": {
+                  "type": "string"
+                },
+                "used": {
+                  "type": "integer"
+                },
+                "max": {
+                  "type": "integer"
+                }
+              }
+            }
+          }
+        }
+      },
       "NotFound": {
         "description": "Unknown id (channel, mix, proposal or point)",
         "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } }
@@ -988,6 +1165,258 @@
       }
     },
     "schemas": {
+      "WatchTarget": {
+        "type": "object",
+        "description": "Exactly one of point, object or group.",
+        "additionalProperties": false,
+        "properties": {
+          "point": {
+            "type": "string",
+            "description": "Point id: raw key, slug or alias."
+          },
+          "object": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 16777215,
+            "description": "Object address (decimal)."
+          },
+          "group": {
+            "type": "object",
+            "required": [
+              "object",
+              "group"
+            ],
+            "additionalProperties": false,
+            "properties": {
+              "object": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 16777215
+              },
+              "group": {
+                "type": "string",
+                "description": "Group name, e.g. Channel 3."
+              }
+            }
+          }
+        }
+      },
+      "WatchEntry": {
+        "type": "object",
+        "required": [
+          "target"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "target": {
+            "$ref": "#/components/schemas/WatchTarget"
+          },
+          "visible": {
+            "type": "boolean"
+          },
+          "subscribe": {
+            "type": "boolean"
+          },
+          "rateMs": {
+            "type": "integer",
+            "minimum": 10,
+            "maximum": 60000
+          },
+          "editable": {
+            "type": "boolean"
+          }
+        }
+      },
+      "WatchConfigBody": {
+        "type": "object",
+        "required": [
+          "entries"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "schemaVersion": {
+            "type": "integer",
+            "enum": [
+              1
+            ]
+          },
+          "entries": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/WatchEntry"
+            }
+          }
+        }
+      },
+      "WatchPatch": {
+        "type": "object",
+        "minProperties": 1,
+        "additionalProperties": false,
+        "properties": {
+          "visible": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "subscribe": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "rateMs": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 10,
+            "maximum": 60000
+          },
+          "editable": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "Changing this needs X-Pisound-Role: admin."
+          }
+        }
+      },
+      "WatchPointSetting": {
+        "type": "object",
+        "required": [
+          "key",
+          "id",
+          "visible",
+          "subscribe",
+          "rateMs",
+          "editable"
+        ],
+        "properties": {
+          "key": {
+            "type": "string",
+            "description": "Raw key o<object>.p<param>."
+          },
+          "id": {
+            "type": "string"
+          },
+          "visible": {
+            "type": "boolean"
+          },
+          "subscribe": {
+            "type": "boolean",
+            "description": "Effective: false for points that are not subscribable."
+          },
+          "rateMs": {
+            "type": "integer"
+          },
+          "editable": {
+            "type": "boolean",
+            "description": "Effective: needs the label layer editable flag, a writable kind and editable set by an admin."
+          }
+        }
+      },
+      "WatchView": {
+        "type": "object",
+        "required": [
+          "schemaVersion",
+          "entries",
+          "persistent",
+          "catalog",
+          "budget",
+          "points",
+          "warnings"
+        ],
+        "properties": {
+          "schemaVersion": {
+            "type": "integer"
+          },
+          "entries": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/WatchEntry"
+            }
+          },
+          "persistent": {
+            "type": "boolean",
+            "description": "False when PISOUND_DSP_WATCH_PATH is unset: the config lives in memory only."
+          },
+          "catalog": {
+            "type": "string",
+            "enum": [
+              "generated",
+              "builtin"
+            ]
+          },
+          "budget": {
+            "type": "object",
+            "properties": {
+              "max": {
+                "type": "integer"
+              },
+              "used": {
+                "type": "integer"
+              }
+            }
+          },
+          "points": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/WatchPointSetting"
+            },
+            "description": "Only points that are visible, subscribed or editable."
+          },
+          "warnings": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        }
+      },
+      "WatchPointResult": {
+        "type": "object",
+        "required": [
+          "target",
+          "entry",
+          "effective",
+          "budget"
+        ],
+        "properties": {
+          "target": {
+            "type": "object",
+            "properties": {
+              "point": {
+                "type": "string"
+              }
+            }
+          },
+          "entry": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/WatchEntry"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "effective": {
+            "$ref": "#/components/schemas/WatchPointSetting"
+          },
+          "budget": {
+            "type": "object",
+            "properties": {
+              "max": {
+                "type": "integer"
+              },
+              "used": {
+                "type": "integer"
+              }
+            }
+          }
+        }
+      },
       "AgcGate": {
         "type": "object",
         "description": "Both layers of the AGC gate for the agc-pi fader rider. effective is the stricter of the two.",
