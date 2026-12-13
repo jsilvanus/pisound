@@ -1,0 +1,134 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Synthetic Audio Architect-style design fixture for pisound tests.
+  Invented names and numbers only. This is NOT a real design file.
+  Shape: Device > VirtualDevices > VirtualDevice[Name="Audio"] > Object > InputDock/OutputDock/StateVariables.
+  Scalar attributes on StateVariable: Name, ID, ClassID, Group, Min, Max, Value.
+  Enum params carry a ValueStrings list. Object Address is decimal here.
+  Class ids 106, 111, 112, 113, 918 follow the real class map; 120-122, 130 and the
+  object class ids are invented for this fixture.
+-->
+<Device Name="SyntheticDesign" FormatVersion="1">
+  <VirtualDevices>
+    <VirtualDevice Name="Audio" ClassID="0">
+      <Object Name="Input Card 1" Address="100" ClassID="1001">
+        <OutputDock Name="Lectern Mic"/>
+        <OutputDock Name="Pulpit Mic"/>
+        <OutputDock Name="Wireless &amp; Hand"/>
+        <StateVariables>
+          <StateVariable Name="Input Mode" ID="10" ClassID="113" Group="Input 1" Min="0" Max="2" Value="1">
+            <ValueStrings>
+              <ValueString>Line</ValueString>
+              <ValueString>Mic</ValueString>
+              <ValueString>Phantom</ValueString>
+            </ValueStrings>
+          </StateVariable>
+          <StateVariable Name="Gain" ID="11" ClassID="106" Group="Input 1" Min="-80" Max="12" Value="20"/>
+        </StateVariables>
+      </Object>
+      <Object Name="Speech Mixer" Address="260" ClassID="2001">
+        <InputDock Name="Mic A"/>
+        <InputDock Name="Mic B"/>
+        <InputDock Name="Mic C"/>
+        <InputDock Name="Mic D"/>
+        <OutputDock Name="Speech Out L"/>
+        <OutputDock Name="Speech Out R"/>
+        <StateVariables>
+          <StateVariable Name="Gain" ID="100" ClassID="106" Group="Channel 1" Min="-80" Max="12" Value="0"/>
+          <StateVariable Name="Mute" ID="101" ClassID="111" Group="Channel 1" Min="0" Max="1" Value="0"/>
+          <StateVariable Name="Label" ID="200" ClassID="918" Group="Channel 1" Min="0" Max="0" Value="Mic A"/>
+          <StateVariable Name="Gain" ID="102" ClassID="106" Group="Channel 2" Min="-80" Max="12" Value="0"/>
+          <StateVariable Name="Mute" ID="103" ClassID="111" Group="Channel 2" Min="0" Max="1" Value="0"/>
+          <StateVariable Name="Label" ID="201" ClassID="918" Group="Channel 2" Min="0" Max="0" Value="Mic B"/>
+          <StateVariable Name="Gain" ID="104" ClassID="106" Group="Channel 3" Min="-80" Max="12" Value="-6"/>
+          <StateVariable Name="Mute" ID="105" ClassID="111" Group="Channel 3" Min="0" Max="1" Value="1"/>
+          <StateVariable Name="Label" ID="202" ClassID="918" Group="Channel 3" Min="0" Max="0" Value="Mic C"/>
+          <StateVariable Name="Gain" ID="106" ClassID="106" Group="Channel 4" Min="-80" Max="12" Value="0"/>
+          <StateVariable Name="Mute" ID="107" ClassID="111" Group="Channel 4" Min="0" Max="1" Value="0"/>
+          <StateVariable Name="Label" ID="203" ClassID="918" Group="Channel 4" Min="0" Max="0" Value="Mic D"/>
+          <StateVariable Name="Master Gain" ID="120" ClassID="106" Group="Main" Min="-80" Max="12" Value="0"/>
+        </StateVariables>
+      </Object>
+      <Object Name="Router 4x4" Address="300" ClassID="3001">
+        <InputDock Name="In 1"/>
+        <InputDock Name="In 2"/>
+        <InputDock Name="In 3"/>
+        <InputDock Name="In 4"/>
+        <OutputDock Name="Out 1"/>
+        <OutputDock Name="Out 2"/>
+        <OutputDock Name="Out 3"/>
+        <OutputDock Name="Out 4"/>
+        <StateVariables>
+          <StateVariable Name="Crosspoint In 1" ID="1" ClassID="112" Group="Output 1" Min="0" Max="1" Value="1"/>
+          <StateVariable Name="Crosspoint In 2" ID="2" ClassID="112" Group="Output 1" Min="0" Max="1" Value="0"/>
+          <StateVariable Name="Crosspoint In 3" ID="3" ClassID="112" Group="Output 1" Min="0" Max="1" Value="0"/>
+          <StateVariable Name="Crosspoint In 4" ID="4" ClassID="112" Group="Output 1" Min="0" Max="1" Value="0"/>
+          <StateVariable Name="Crosspoint In 1" ID="5" ClassID="112" Group="Output 2" Min="0" Max="1" Value="0"/>
+          <StateVariable Name="Crosspoint In 2" ID="6" ClassID="112" Group="Output 2" Min="0" Max="1" Value="1"/>
+          <StateVariable Name="Crosspoint In 3" ID="7" ClassID="112" Group="Output 2" Min="0" Max="1" Value="0"/>
+          <StateVariable Name="Crosspoint In 4" ID="8" ClassID="112" Group="Output 2" Min="0" Max="1" Value="0"/>
+          <StateVariable Name="Crosspoint In 1" ID="9" ClassID="112" Group="Output 3" Min="0" Max="1" Value="0"/>
+          <StateVariable Name="Crosspoint In 2" ID="10" ClassID="112" Group="Output 3" Min="0" Max="1" Value="0"/>
+          <StateVariable Name="Crosspoint In 3" ID="11" ClassID="112" Group="Output 3" Min="0" Max="1" Value="1"/>
+          <StateVariable Name="Crosspoint In 4" ID="12" ClassID="112" Group="Output 3" Min="0" Max="1" Value="0"/>
+          <StateVariable Name="Crosspoint In 1" ID="13" ClassID="112" Group="Output 4" Min="0" Max="1" Value="0"/>
+          <StateVariable Name="Crosspoint In 2" ID="14" ClassID="112" Group="Output 4" Min="0" Max="1" Value="0"/>
+          <StateVariable Name="Crosspoint In 3" ID="15" ClassID="112" Group="Output 4" Min="0" Max="1" Value="0"/>
+          <StateVariable Name="Crosspoint In 4" ID="16" ClassID="112" Group="Output 4" Min="0" Max="1" Value="1"/>
+          <StateVariable Name="Crosspoint Gain In 1" ID="33" ClassID="106" Group="Output 1" Min="-80" Max="12" Value="0"/>
+          <StateVariable Name="Crosspoint Gain In 2" ID="34" ClassID="106" Group="Output 1" Min="-80" Max="12" Value="0"/>
+          <StateVariable Name="Crosspoint Gain In 3" ID="35" ClassID="106" Group="Output 1" Min="-80" Max="12" Value="0"/>
+          <StateVariable Name="Crosspoint Gain In 4" ID="36" ClassID="106" Group="Output 1" Min="-80" Max="12" Value="0"/>
+          <StateVariable Name="Crosspoint Gain In 1" ID="37" ClassID="106" Group="Output 2" Min="-80" Max="12" Value="0"/>
+          <StateVariable Name="Crosspoint Gain In 2" ID="38" ClassID="106" Group="Output 2" Min="-80" Max="12" Value="0"/>
+          <StateVariable Name="Crosspoint Gain In 3" ID="39" ClassID="106" Group="Output 2" Min="-80" Max="12" Value="0"/>
+          <StateVariable Name="Crosspoint Gain In 4" ID="40" ClassID="106" Group="Output 2" Min="-80" Max="12" Value="0"/>
+          <StateVariable Name="Crosspoint Gain In 1" ID="41" ClassID="106" Group="Output 3" Min="-80" Max="12" Value="0"/>
+          <StateVariable Name="Crosspoint Gain In 2" ID="42" ClassID="106" Group="Output 3" Min="-80" Max="12" Value="0"/>
+          <StateVariable Name="Crosspoint Gain In 3" ID="43" ClassID="106" Group="Output 3" Min="-80" Max="12" Value="0"/>
+          <StateVariable Name="Crosspoint Gain In 4" ID="44" ClassID="106" Group="Output 3" Min="-80" Max="12" Value="0"/>
+          <StateVariable Name="Crosspoint Gain In 1" ID="45" ClassID="106" Group="Output 4" Min="-80" Max="12" Value="0"/>
+          <StateVariable Name="Crosspoint Gain In 2" ID="46" ClassID="106" Group="Output 4" Min="-80" Max="12" Value="0"/>
+          <StateVariable Name="Crosspoint Gain In 3" ID="47" ClassID="106" Group="Output 4" Min="-80" Max="12" Value="0"/>
+          <StateVariable Name="Crosspoint Gain In 4" ID="48" ClassID="106" Group="Output 4" Min="-80" Max="12" Value="0"/>
+        </StateVariables>
+      </Object>
+      <Object Name="Level Trim" Address="340" ClassID="4001">
+        <InputDock Name="In"/>
+        <OutputDock Name="Out"/>
+        <StateVariables>
+          <StateVariable Name="Gain" ID="1" ClassID="106" Group="Main" Min="-80" Max="12" Value="-6"/>
+        </StateVariables>
+      </Object>
+      <Object Name="Speech EQ" Address="360" ClassID="5001">
+        <InputDock Name="In"/>
+        <OutputDock Name="Out"/>
+        <StateVariables>
+          <StateVariable Name="Frequency" ID="10" ClassID="120" Group="Band 1" Min="20" Max="20000" Value="250"/>
+          <StateVariable Name="Boost/Cut" ID="11" ClassID="121" Group="Band 1" Min="-15" Max="15" Value="0"/>
+          <StateVariable Name="Width" ID="12" ClassID="122" Group="Band 1" Min="0.1" Max="4" Value="1"/>
+          <StateVariable Name="Frequency" ID="13" ClassID="120" Group="Band 2" Min="20" Max="20000" Value="3000"/>
+          <StateVariable Name="Boost/Cut" ID="14" ClassID="121" Group="Band 2" Min="-15" Max="15" Value="0"/>
+          <StateVariable Name="Width" ID="15" ClassID="122" Group="Band 2" Min="0.1" Max="4" Value="1"/>
+        </StateVariables>
+      </Object>
+      <Object Name="Speech Meter" Address="400" ClassID="6001">
+        <InputDock Name="In"/>
+        <StateVariables>
+          <StateVariable Name="Level" ID="1" ClassID="130" Group="Channel 1" Min="-120" Max="12" Value="-60"/>
+        </StateVariables>
+      </Object>
+    </VirtualDevice>
+    <VirtualDevice Name="Logic" ClassID="0">
+      <Object Name="Logic AND 1" Address="900" ClassID="7001">
+        <StateVariables>
+          <StateVariable Name="Output" ID="1" ClassID="112" Group="Logic" Min="0" Max="1" Value="0"/>
+        </StateVariables>
+      </Object>
+    </VirtualDevice>
+  </VirtualDevices>
+  <Resource Name="LayoutThumbnail" Encoding="base64">
+    QmxmR0l106g68CAMOTvmBj0Ll/NMBROmIfUxlbHA7PW64ulLostzrrrkbCuqYSvz8P5hR5bcLtAR
+    XRGF0GAMoyvewMfExdEdJVYL5RzJI6XDYhnxxJ5T/GdDkaDXoq+J
+  </Resource>
+</Device>
