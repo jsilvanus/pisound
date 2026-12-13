@@ -67,10 +67,24 @@ export function percentToRaw(percent: number): number {
   return Math.round(percent * PERCENT_SCALE);
 }
 
+/** Latest values for one parameter. Stored entries carry no stale flag; `get()` adds it. */
 export interface DspCacheEntry {
   raw?: number;
   percent?: number;
+  /** Time of the last value message (same as `lastSeenAt`, kept for existing callers). */
   at: string;
+  /** Time of the last SET / SET PERCENT received for this parameter. */
+  lastSeenAt: string;
+  /** True while the subscription watchdog considers this value out of date (B7). */
+  stale: boolean;
+}
+
+/** A SET (0x88) or SET PERCENT (0x8D) body, decoded to its address and raw value. */
+export interface AddressedValue {
+  msgType: number;
+  objectAddress: number;
+  paramId: number;
+  value: number;
 }
 
 export interface DspSnapshotItem {
@@ -116,49 +130,94 @@ const POINT_INDEX: ReadonlyMap<string, DspPoint> = (() => {
   return index;
 })();
 
-/** Cache of the latest raw and percent values per DSP parameter. */
+/** The built-in hand-catalog point at an address, if there is one. */
+export function builtinPointFor(objectAddress: number, paramId: number): DspPoint | undefined {
+  return POINT_INDEX.get(keyOf(objectAddress, paramId));
+}
+
+/**
+ * Decodes a London DI message body (no STX/ETX/checksum) when it is a value message.
+ * Body layout: byte 0 msg type, 1-2 node, 3 VD, 4-6 object id, 7-8 param id, 9-12 value (int32 BE).
+ * Only SET (0x88) and SET PERCENT (0x8D) are value messages; anything else, or a short body, gives null.
+ */
+export function parseValueMessage(body: Buffer): AddressedValue | null {
+  if (body.length < 13) return null;
+  const msgType = body[0]!;
+  if (msgType !== MSG_SET && msgType !== MSG_SET_PERCENT) return null;
+  return {
+    msgType,
+    objectAddress: body.readUIntBE(4, 3),
+    paramId: body.readUInt16BE(7),
+    value: body.readInt32BE(9),
+  };
+}
+
+/** Cache of the latest raw and percent values per DSP parameter, for any address (built-in or generated). */
 export class DspValueCache {
-  private readonly entries = new Map<string, DspCacheEntry>();
+  private readonly entries = new Map<string, Omit<DspCacheEntry, 'stale'>>();
+  private readonly staleKeys = new Set<string>();
 
   /** Entry for a catalog point, if any value has been seen. */
   get(point: DspPoint): DspCacheEntry | undefined {
-    return this.entries.get(keyOf(point.objectAddress, point.paramId));
+    return this.getAt(point.objectAddress, point.paramId);
+  }
+
+  /** Entry for an address, if any value has been seen. */
+  getAt(objectAddress: number, paramId: number): DspCacheEntry | undefined {
+    const k = keyOf(objectAddress, paramId);
+    const e = this.entries.get(k);
+    return e ? { ...e, stale: this.staleKeys.has(k) } : undefined;
   }
 
   setRaw(objectAddress: number, paramId: number, raw: number, at: string = new Date().toISOString()): void {
     const k = keyOf(objectAddress, paramId);
     const prev = this.entries.get(k);
-    this.entries.set(k, { ...(prev ?? {}), raw, at });
+    this.entries.set(k, { ...(prev ?? {}), raw, at, lastSeenAt: at });
   }
 
   setPercent(objectAddress: number, paramId: number, percent: number, at: string = new Date().toISOString()): void {
     const k = keyOf(objectAddress, paramId);
     const prev = this.entries.get(k);
-    this.entries.set(k, { ...(prev ?? {}), percent, at });
+    this.entries.set(k, { ...(prev ?? {}), percent, at, lastSeenAt: at });
+  }
+
+  /** Marks a parameter's cached value stale (or fresh again). Works before any value has arrived. */
+  setStale(objectAddress: number, paramId: number, stale: boolean): void {
+    const k = keyOf(objectAddress, paramId);
+    if (stale) this.staleKeys.add(k);
+    else this.staleKeys.delete(k);
+  }
+
+  isStale(objectAddress: number, paramId: number): boolean {
+    return this.staleKeys.has(keyOf(objectAddress, paramId));
+  }
+
+  /**
+   * Stores a SET / SET PERCENT body for any address (the value cache for generated catalog points
+   * needs this). Returns the decoded address, or null when the body is not a value message.
+   */
+  applyAddressedMessage(body: Buffer, at: string = new Date().toISOString()): AddressedValue | null {
+    const hit = parseValueMessage(body);
+    if (!hit) return null;
+    if (hit.msgType === MSG_SET) {
+      this.setRaw(hit.objectAddress, hit.paramId, hit.value, at);
+    } else {
+      this.setPercent(hit.objectAddress, hit.paramId, percentRawToPercent(hit.value), at);
+    }
+    return hit;
   }
 
   /**
    * Updates the cache from a decoded London DI message body (no STX/ETX/checksum).
-   * Body layout: byte 0 msg type, 1-2 node, 3 VD, 4-6 object id, 7-8 param id, 9-12 value (int32 BE).
-   * Handles SET (0x88 → raw) and SET PERCENT (0x8D → percent). Returns the point that changed,
-   * or null for short bodies, other message types and unknown points.
+   * Handles SET (0x88 → raw) and SET PERCENT (0x8D → percent). Returns the built-in point that
+   * changed, or null for short bodies, other message types and addresses outside the built-in catalog.
    */
   applyLondonDiMessage(body: Buffer, at: string = new Date().toISOString()): DspPoint | null {
-    if (body.length < 13) return null;
-    const msgType = body[0];
-    if (msgType !== MSG_SET && msgType !== MSG_SET_PERCENT) return null;
-
-    const objectAddress = body.readUIntBE(4, 3);
-    const paramId = body.readUInt16BE(7);
-    const point = POINT_INDEX.get(keyOf(objectAddress, paramId));
+    const hit = parseValueMessage(body);
+    if (!hit) return null;
+    const point = POINT_INDEX.get(keyOf(hit.objectAddress, hit.paramId));
     if (!point) return null;
-
-    const value = body.readInt32BE(9);
-    if (msgType === MSG_SET) {
-      this.setRaw(objectAddress, paramId, value, at);
-    } else {
-      this.setPercent(objectAddress, paramId, percentRawToPercent(value), at);
-    }
+    this.applyAddressedMessage(body, at);
     return point;
   }
 

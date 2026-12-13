@@ -264,3 +264,35 @@ export function buildSubscribeStatePacket(
   body.writeUInt32BE(rateMs, 9);
   return encodePacket(body);
 }
+
+function unsubscribeBody(msgType: number, paramId: number, nodeId: number, objectId: Buffer): Buffer {
+  const body = Buffer.alloc(9);
+  body[0] = msgType;
+  body.writeUInt16BE(nodeId, 1);
+  body[3] = VD_AUDIO;
+  objectId.copy(body, 4, 0, 3);
+  body.writeUInt16BE(paramId, 7);
+  return body;
+}
+
+/**
+ * Builds an Unsubscribe State packet (0x8A) that cancels a SUBSCRIBE (0x89). Body: header, object
+ * id, parameter id, no rate. The layout is not in docs/protocol-london-di.md; confirm it on hardware
+ * before relying on it (B7 tests only assert the message type).
+ */
+export function buildUnsubscribeStatePacket(
+  paramId: number,
+  nodeId: number = DEFAULT_NODE_ID,
+  objectId: Buffer = DEFAULT_OBJECT_ID
+): Buffer {
+  return encodePacket(unsubscribeBody(MSG_UNSUBSCRIBE, paramId, nodeId, objectId));
+}
+
+/** Builds an Unsubscribe Percent packet (0x8F) that cancels a SUBSCRIBE PERCENT (0x8E). Same layout as buildUnsubscribeStatePacket. */
+export function buildUnsubscribePercentPacket(
+  paramId: number,
+  nodeId: number = DEFAULT_NODE_ID,
+  objectId: Buffer = DEFAULT_OBJECT_ID
+): Buffer {
+  return encodePacket(unsubscribeBody(MSG_UNSUBSCRIBE_PERCENT, paramId, nodeId, objectId));
+}

@@ -619,6 +619,9 @@ export function createServer(options: ServerOptions = {}): {
       reply.raw.write(`event: agc_gate_change\ndata: ${JSON.stringify(state)}\n\n`);
     };
 
+    // A watching client keeps the meter points subscribed (B7 refcount); released on close below.
+    manager.acquireMeters();
+
     manager.on('mic_change', onMicChange);
     manager.on('preset_change', onPresetChange);
     manager.on('bulk_change', onBulkChange);
@@ -637,6 +640,7 @@ export function createServer(options: ServerOptions = {}): {
       manager.off('dsp_value', onDspValue);
       manager.off('gate_change', onGateChange);
       manager.off('agc_gate_change', onAgcGateChange);
+      manager.releaseMeters();
     });
   });
 

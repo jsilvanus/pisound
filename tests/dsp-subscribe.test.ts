@@ -156,15 +156,15 @@ test('dsp subscribe: router crosspoints (obj 334) get raw SUBSCRIBE only, no SUB
   assert.ok(routerPackets.every((b) => b[0] === 0x89), 'router crosspoints must all be raw SUBSCRIBE (0x89)');
 });
 
-test('dsp subscribe: PISOUND_DSP_READ=0 sends no DSP point subscriptions', () => {
+test('dsp subscribe: PISOUND_DSP_READ=0 sends no DSP point subscriptions', async () => {
   const saved = process.env.PISOUND_DSP_READ;
   process.env.PISOUND_DSP_READ = '0';
   const manager = new SoundManager({ mode: 'simulation', enableAutoPiLoop: false });
   const sent: Buffer[] = [];
   (manager as unknown as { soundweb: { send: (p: Buffer) => void } }).soundweb.send = (p: Buffer) => sent.push(p);
   try {
-    manager.subscribeDspPoints();
-    assert.equal(sent.length, 0, 'PISOUND_DSP_READ=0 must send nothing from subscribeDspPoints()');
+    await manager.refreshDspSubscriptions();
+    assert.equal(sent.length, 0, 'PISOUND_DSP_READ=0 must send nothing from the subscription plan');
   } finally {
     manager.close();
     if (saved === undefined) delete process.env.PISOUND_DSP_READ;
@@ -195,13 +195,13 @@ test('dsp subscribe: PISOUND_DSP_METERS=1 subscribes meters raw-only at PISOUND_
   assert.equal(percentToMeters.length, 0, 'meters must not get SUBSCRIBE PERCENT');
 });
 
-test('dsp subscribe: simulator answers subscriptions and the reply lands in the cache', () => {
+test('dsp subscribe: simulator answers subscriptions and the reply lands in the cache', async () => {
   const manager = new SoundManager({ mode: 'simulation', enableAutoPiLoop: false });
   try {
     const emitted: string[] = [];
     manager.on('dsp_value', (item: { pointId: string }) => emitted.push(item.pointId));
 
-    manager.subscribeDspPoints();
+    await manager.refreshDspSubscriptions();
 
     const cache = manager.getDspCache();
     const mute = findPoint('sakasti.mute') as DspPoint;
