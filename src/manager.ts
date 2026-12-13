@@ -36,13 +36,14 @@ import {
 import { SoundwebClient } from './soundweb/client.js';
 import { SoundwebSimulator } from './soundweb/simulator.js';
 import { DSP_OBJECTS, findPoint, loadEffectiveCatalog, type DspZone } from './dsp/points.js';
-import { DspValueCache, builtinPointFor } from './dsp/values.js';
+import { DspValueCache, builtinPointFor, parseValueMessage } from './dsp/values.js';
 import {
   SubscriptionManager,
   planDspSubscriptions,
   readSubscriptionTiming,
   WATCHDOG_TICK_MS,
 } from './dsp/discovery/subscriptions.js';
+import { SweepRunner, SweepWaiter, readSweepMax, type SweepIo, type SweepJob } from './dsp/discovery/sweep.js';
 import {
   DspChangeGate,
   type ChangeItem,
@@ -122,6 +123,8 @@ export interface SoundManagerOptions {
   dspWatchPath?: string | undefined;
   /** Subscription budget. Default: PISOUND_DSP_MAX_SUBS, else 800. */
   dspMaxSubs?: number | undefined;
+  /** Cap on points per one-shot sweep. Default: PISOUND_DSP_SWEEP_MAX, else 5000. */
+  dspSweepMax?: number | undefined;
 }
 
 /** Result of changing one point's watch entry. */
@@ -151,6 +154,8 @@ export class SoundManager extends EventEmitter {
   private readonly watchWarnings: string[];
   private readonly subscriptions: SubscriptionManager;
   private readonly subscriptionWatchdog: NodeJS.Timeout;
+  private readonly sweepWaiter = new SweepWaiter();
+  private readonly sweeps: SweepRunner;
   private readonly injectedCatalog: EffectiveCatalog | undefined;
   private effectiveCatalogPromise: Promise<EffectiveCatalog> | undefined;
 
@@ -242,6 +247,21 @@ export class SoundManager extends EventEmitter {
     });
     this.subscriptionWatchdog = setInterval(() => this.subscriptions.checkStale(), WATCHDOG_TICK_MS);
     this.subscriptionWatchdog.unref();
+
+    const sweepIo: SweepIo = {
+      send: (packet) => this.soundweb.send(packet),
+      managed: (objectAddress, paramId) =>
+        this.subscriptions.isSubscribed(objectAddress, paramId, 'state') ||
+        this.subscriptions.isSubscribed(objectAddress, paramId, 'percent'),
+      hasValue: (objectAddress, paramId) => this.dspCache.getAt(objectAddress, paramId) !== undefined,
+      waiter: this.sweepWaiter,
+    };
+    this.sweeps = new SweepRunner({
+      catalog: () => this.getEffectiveCatalog(),
+      io: sweepIo,
+      maxPoints: options.dspSweepMax ?? readSweepMax(),
+      readEnabled: () => (process.env.PISOUND_DSP_READ ?? '1') !== '0',
+    });
 
     this.dspGate = new DspChangeGate({
       mode: options.dspWriteMode,
@@ -1335,9 +1355,12 @@ export class SoundManager extends EventEmitter {
     // Two-way synchronization: handle parameter changes arriving from physical DSP (AMX, iPad Mika)
     this.soundweb.on('message', (body: Buffer) => {
       this.handleIncomingLondonDi(body);
-      const hit = this.dspCache.applyAddressedMessage(body);
+      const parsed = parseValueMessage(body);
+      const source = parsed && this.sweepWaiter.isTracked(parsed.objectAddress, parsed.paramId) ? 'sweep' : 'subscribe';
+      const hit = this.dspCache.applyAddressedMessage(body, undefined, source);
       if (!hit) return;
       this.subscriptions.noteValue(hit.objectAddress, hit.paramId);
+      this.sweepWaiter.noteValue(hit.objectAddress, hit.paramId);
       const point = builtinPointFor(hit.objectAddress, hit.paramId);
       const item = point ? this.dspCache.item(point) : undefined;
       if (item) this.emit('dsp_value', item);
@@ -1417,6 +1440,19 @@ export class SoundManager extends EventEmitter {
         meterRateMs: readSubscriptionTiming().meterRateMs,
       }),
     );
+  }
+
+  /**
+   * Starts a one-shot sweep read (B8). Resolves with the job id. Throws SweepError: bad_sweep,
+   * unknown_object / unknown_group / unknown_point, sweep_too_large, sweep_in_progress, read_disabled.
+   */
+  public startDspSweep(body: unknown): Promise<{ id: string }> {
+    return this.sweeps.start(body);
+  }
+
+  /** A sweep job by id, or undefined when unknown or no longer kept (the last 5 are kept). */
+  public getDspSweep(id: string): SweepJob | undefined {
+    return this.sweeps.get(id);
   }
 
   /** An SSE client attached: meter points are subscribed while at least one client is attached. */

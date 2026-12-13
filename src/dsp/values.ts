@@ -77,7 +77,11 @@ export interface DspCacheEntry {
   lastSeenAt: string;
   /** True while the subscription watchdog considers this value out of date (B7). */
   stale: boolean;
+  /** How the value arrived: a standing subscription, or a one-shot sweep read (B8). */
+  source: DspCacheSource;
 }
+
+export type DspCacheSource = 'subscribe' | 'sweep';
 
 /** A SET (0x88) or SET PERCENT (0x8D) body, decoded to its address and raw value. */
 export interface AddressedValue {
@@ -169,16 +173,28 @@ export class DspValueCache {
     return e ? { ...e, stale: this.staleKeys.has(k) } : undefined;
   }
 
-  setRaw(objectAddress: number, paramId: number, raw: number, at: string = new Date().toISOString()): void {
+  setRaw(
+    objectAddress: number,
+    paramId: number,
+    raw: number,
+    at: string = new Date().toISOString(),
+    source: DspCacheSource = 'subscribe',
+  ): void {
     const k = keyOf(objectAddress, paramId);
     const prev = this.entries.get(k);
-    this.entries.set(k, { ...(prev ?? {}), raw, at, lastSeenAt: at });
+    this.entries.set(k, { ...(prev ?? {}), raw, at, lastSeenAt: at, source });
   }
 
-  setPercent(objectAddress: number, paramId: number, percent: number, at: string = new Date().toISOString()): void {
+  setPercent(
+    objectAddress: number,
+    paramId: number,
+    percent: number,
+    at: string = new Date().toISOString(),
+    source: DspCacheSource = 'subscribe',
+  ): void {
     const k = keyOf(objectAddress, paramId);
     const prev = this.entries.get(k);
-    this.entries.set(k, { ...(prev ?? {}), percent, at, lastSeenAt: at });
+    this.entries.set(k, { ...(prev ?? {}), percent, at, lastSeenAt: at, source });
   }
 
   /** Marks a parameter's cached value stale (or fresh again). Works before any value has arrived. */
@@ -196,13 +212,17 @@ export class DspValueCache {
    * Stores a SET / SET PERCENT body for any address (the value cache for generated catalog points
    * needs this). Returns the decoded address, or null when the body is not a value message.
    */
-  applyAddressedMessage(body: Buffer, at: string = new Date().toISOString()): AddressedValue | null {
+  applyAddressedMessage(
+    body: Buffer,
+    at: string = new Date().toISOString(),
+    source: DspCacheSource = 'subscribe',
+  ): AddressedValue | null {
     const hit = parseValueMessage(body);
     if (!hit) return null;
     if (hit.msgType === MSG_SET) {
-      this.setRaw(hit.objectAddress, hit.paramId, hit.value, at);
+      this.setRaw(hit.objectAddress, hit.paramId, hit.value, at, source);
     } else {
-      this.setPercent(hit.objectAddress, hit.paramId, percentRawToPercent(hit.value), at);
+      this.setPercent(hit.objectAddress, hit.paramId, percentRawToPercent(hit.value), at, source);
     }
     return hit;
   }

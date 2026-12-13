@@ -407,6 +407,74 @@ async function runDspWatchConfig(args: string[]): Promise<void> {
   printWatchPoint(res.effective, res.budget);
 }
 
+interface SweepJobView {
+  id: string;
+  state: 'running' | 'done' | 'failed';
+  progress: { done: number; total: number };
+  confirmed: number;
+  unconfirmed: string[];
+  skipped: { managed: number; notSubscribable: number };
+  error?: string;
+}
+
+/**
+ * `pisound dsp sweep [--object X | --group G | --all] [--wait]`: one-shot read of the DSP values
+ * (subscribe, first value, unsubscribe; the values land in the cache). Without --wait it prints the
+ * job id and returns. With --wait it polls until the job is done and prints the unconfirmed points.
+ * X is an object address or name. --all reads every catalog point (capped by PISOUND_DSP_SWEEP_MAX).
+ */
+async function runDspSweep(args: string[]): Promise<void> {
+  const usage = [
+    'Usage: pisound dsp sweep [--object <address|name>] [--group <name>] [--all] [--wait]',
+    '  --object alone reads every point of one object; with --group, one group of it.',
+    '  --all reads the whole catalog (capped by PISOUND_DSP_SWEEP_MAX on the service).',
+  ].join('\n');
+  const body: Record<string, unknown> = {};
+  let wait = false;
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i];
+    if (a === '--wait') {
+      wait = true;
+    } else if (a === '--all') {
+      body.all = true;
+    } else if (a === '--object' || a === '--group') {
+      const value = args[i + 1];
+      if (!value || value.startsWith('--')) {
+        console.error(usage);
+        process.exit(1);
+      }
+      body[a === '--object' ? 'object' : 'group'] = value;
+      i++;
+    } else {
+      console.error(usage);
+      process.exit(1);
+    }
+  }
+  if (body.all === undefined && body.object === undefined && body.group === undefined) {
+    console.error(usage);
+    process.exit(1);
+  }
+
+  const started = await fetchJson<{ id: string }>('/api/v1/dsp/sweep', { method: 'POST', body: JSON.stringify(body) });
+  console.log(`Sweep ${started.id} started`);
+  if (!wait) return;
+
+  let job: SweepJobView;
+  do {
+    await new Promise((resolve) => setTimeout(resolve, 500));
+    job = await fetchJson<SweepJobView>(`/api/v1/dsp/sweep/${started.id}`);
+    process.stderr.write(`\r${job.progress.done}/${job.progress.total} points`);
+  } while (job.state === 'running');
+  process.stderr.write('\n');
+
+  if (job.state === 'failed') {
+    console.error(`\x1b[31mSweep failed:\x1b[0m ${job.error ?? 'unknown error'}`);
+    process.exit(1);
+  }
+  console.log(`Confirmed: ${job.confirmed}   Unconfirmed: ${job.unconfirmed.length}   Skipped (held by subscriptions): ${job.skipped.managed}   Not subscribable: ${job.skipped.notSubscribable}`);
+  for (const key of job.unconfirmed) console.log(`  no answer: ${key}`);
+}
+
 async function runDspCommand(args: string[]): Promise<void> {
   const sub = args[0];
 
@@ -417,6 +485,11 @@ async function runDspCommand(args: string[]): Promise<void> {
 
   if (sub === 'watch-config') {
     await runDspWatchConfig(args.slice(1));
+    return;
+  }
+
+  if (sub === 'sweep') {
+    await runDspSweep(args.slice(1));
     return;
   }
 
@@ -683,7 +756,7 @@ async function runDspCommand(args: string[]): Promise<void> {
   }
 
   console.error(
-    `Usage: pisound dsp <import <design.device> [--out path] | points [--zone z] [--writable] | values | router | outputs | sakasti | video | set | router-set | sakasti-set | video-set | confirm | changes | gate [off|confirm] | watch-config [get|set ...]>`,
+    `Usage: pisound dsp <import <design.device> [--out path] | points [--zone z] [--writable] | values | router | outputs | sakasti | video | set | router-set | sakasti-set | video-set | confirm | changes | gate [off|confirm] | watch-config [get|set ...] | sweep [--object x] [--all] [--wait]>`,
   );
   process.exit(1);
 }
@@ -1100,6 +1173,8 @@ Usage:
                                            Change one point's watch entry. --editable needs --role admin
   pisound dsp watch-config set --file <entries.json> [--role admin]
                                            Replace the whole watch config from a JSON file
+  pisound dsp sweep [--object <addr|name>] [--group g] [--all] [--wait]
+                                           One-shot read of DSP values into the cache (subscribe, first value, unsubscribe)
 `);
 }
 

@@ -23,7 +23,8 @@
     { "name": "presets", "description": "Routing presets and reset. Zone pa: proposed, then confirmed through the gate." },
     { "name": "dsp-read", "description": "Read-only DSP views from the value cache and the point catalog. Never sends to the DSP." },
     { "name": "dsp-write", "description": "DSP change gate: proposals, confirmation, the audit log and the soft layer (GET/PUT /api/v1/dsp/gate). Hard layer is PISOUND_DSP_WRITE (env)." },
-    {"name": "dsp-watch", "description": "Watch config: which DSP points are visible, subscribed, rated and editable (GET/PUT /api/v1/dsp/watch, PATCH /api/v1/dsp/watch/{target}). Stores configuration only; subscriptions follow in B7. Changing editable needs X-Pisound-Role: admin."}
+    {"name": "dsp-watch", "description": "Watch config: which DSP points are visible, subscribed, rated and editable (GET/PUT /api/v1/dsp/watch, PATCH /api/v1/dsp/watch/{target}). Stores configuration only; subscriptions follow in B7. Changing editable needs X-Pisound-Role: admin."},
+    {"name": "dsp-sweep", "description": "One-shot sweep read (POST /api/v1/dsp/sweep, GET /api/v1/dsp/sweep/{id}). Sends SUBSCRIBE and UNSUBSCRIBE only, batch by batch, and fills the value cache with source sweep. Points the subscription manager holds are read from the cache, not touched. One sweep at a time."}
   ],
   "paths": {
     "/health": {
@@ -949,6 +950,67 @@
           "202": { "$ref": "#/components/responses/ProposalAccepted" },
           "400": { "$ref": "#/components/responses/BadRequest" },
           "403": { "$ref": "#/components/responses/DspWriteDisabled" }
+        }
+      }
+    },
+    "/api/v1/dsp/sweep": {
+      "post": {
+        "tags": ["dsp-sweep"],
+        "operationId": "startDspSweep",
+        "summary": "Start a one-shot sweep read",
+        "description": "Selects points by object (address or name), group (with or without object), explicit point ids, or all (must be true). Only one selection kind per request, except object with group. Answers 202 with the job id and runs in the background: subscribes each batch (50 points, first value within 1.5 s), then unsubscribes it. Points that never answer are unconfirmed. Points the subscription manager already holds are read from the cache and not touched. Points that cannot be subscribed (strings) are skipped. Values land in the value cache with source sweep. Only one sweep runs at a time. The selection may cover at most PISOUND_DSP_SWEEP_MAX points (default 5000); a larger one is refused with 400 sweep_too_large. With PISOUND_DSP_READ=0 it is refused with 409 read_disabled.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "object": {"description": "Object address (integer) or object name (case-insensitive).", "oneOf": [{"type": "integer", "minimum": 0}, {"type": "string", "minLength": 1}]},
+                  "group": {"type": "string", "minLength": 1, "description": "Group name, for example Channel 3."},
+                  "points": {"type": "array", "minItems": 1, "items": {"type": "string"}, "description": "Point ids: raw key, slug or alias."},
+                  "all": {"type": "boolean", "enum": [true], "description": "Read every catalog point. Must be explicitly true."}
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "202": {
+            "description": "Sweep accepted and running in the background",
+            "content": {"application/json": {"schema": {"type": "object", "required": ["id"], "properties": {"id": {"type": "string", "format": "uuid"}}}}}
+          },
+          "400": {"$ref": "#/components/responses/BadRequest"},
+          "404": {"description": "unknown_object, unknown_group or unknown_point", "content": {"application/json": {"schema": {"type": "object", "properties": {"error": {"type": "string"}, "message": {"type": "string"}}}}}},
+          "409": {"description": "sweep_in_progress (body gives the running id) or read_disabled", "content": {"application/json": {"schema": {"type": "object", "properties": {"error": {"type": "string"}, "message": {"type": "string"}, "running": {"type": "string"}}}}}}
+        }
+      }
+    },
+    "/api/v1/dsp/sweep/{id}": {
+      "get": {
+        "tags": ["dsp-sweep"],
+        "operationId": "getDspSweep",
+        "summary": "Sweep job state and result",
+        "description": "state is running, done or failed. progress gives points done and in total. confirmed is the number of points that gave a value; unconfirmed lists the raw keys that did not. Only the last 5 jobs are kept in memory.",
+        "parameters": [{"name": "id", "in": "path", "required": true, "schema": {"type": "string"}}],
+        "responses": {
+          "200": {
+            "description": "Job",
+            "content": {"application/json": {"schema": {"type": "object", "required": ["id", "state", "progress", "confirmed", "unconfirmed", "skipped"], "properties": {
+              "id": {"type": "string"},
+              "state": {"type": "string", "enum": ["running", "done", "failed"]},
+              "selection": {"type": "object"},
+              "progress": {"type": "object", "properties": {"done": {"type": "integer"}, "total": {"type": "integer"}}},
+              "confirmed": {"type": "integer"},
+              "unconfirmed": {"type": "array", "items": {"type": "string"}},
+              "skipped": {"type": "object", "properties": {"managed": {"type": "integer"}, "notSubscribable": {"type": "integer"}}},
+              "startedAt": {"type": "string", "format": "date-time"},
+              "finishedAt": {"type": "string", "format": "date-time"},
+              "error": {"type": "string"}
+            }}}}
+          },
+          "404": {"description": "unknown_sweep: no such job (or pruned)", "content": {"application/json": {"schema": {"type": "object", "properties": {"error": {"type": "string"}, "message": {"type": "string"}}}}}}
         }
       }
     },

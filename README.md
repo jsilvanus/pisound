@@ -141,6 +141,7 @@ Environment variables:
 | `PISOUND_DSP_METER_MS` | `500` | Meter subscription rate in milliseconds. |
 | `PISOUND_DSP_WATCH_PATH` | unset | Watch config file (visible, subscribe, rate and editable per point, see `/api/v1/dsp/watch`). Unset keeps the config in memory only. |
 | `PISOUND_DSP_MAX_SUBS` | `800` | Subscription budget: points with an effective subscribe. A PUT or PATCH over it is refused with 409. |
+| `PISOUND_DSP_SWEEP_MAX` | `5000` | Most points one one-shot sweep (`POST /api/v1/dsp/sweep`, `pisound dsp sweep`) may cover. A larger selection is refused with 400 `sweep_too_large`. |
 
 Two layers gate every write (hard and soft; the effective mode is the stricter of the two):
 - **Hard**: `PISOUND_DSP_WRITE` from the environment, fixed for the life of the process.
