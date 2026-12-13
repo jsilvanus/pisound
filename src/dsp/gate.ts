@@ -8,6 +8,11 @@
  * - hard: PISOUND_DSP_WRITE (env, or the `mode` option). Anything other than exactly 'confirm' is 'off'.
  * - soft: runtime switch, starts 'off' at every construction. Can never be 'confirm' while hard is 'off'.
  * 'off' refuses every proposal, so nothing reaches the DSP. Pure logic: no I/O except the injected `send`.
+ *
+ * Point ids are resolved through the effective catalog (raw key, slug or alias). Built-in catalog: the
+ * hand rules apply unchanged (writable flag, legacy kinds, zone). Generated catalog (B11): a point is
+ * writable only when the label layer says editable AND the watch config says editable AND the kind is a
+ * verified editable kind (classes.ts). Unlabelled points are zone pa. Checked again at the final confirm.
  */
 
 import { createHash, randomUUID } from 'node:crypto';
@@ -16,7 +21,10 @@ import {
   buildRecallPresetPacket,
   buildSetRawPacket,
 } from '../protocol/london-di.js';
-import { findPoint, objectIdBytes, type DspPoint, type DspZone } from './points.js';
+import { builtinBasePoints, objectIdBytes, type DspZone } from './points.js';
+import { buildEffectiveCatalog, type EffectiveCatalog, type EffectivePoint } from './discovery/labels.js';
+import { encodeEditable, isEditableKind } from './discovery/classes.js';
+import { emptyWatchConfig, explicitEditable, type WatchConfig } from './discovery/watch.js';
 import { GAIN_MAX_DB, GAIN_MIN_DB, dbToGainRaw, hzToFreqRaw } from './values.js';
 
 export type DspWriteMode = 'off' | 'confirm';
@@ -42,6 +50,7 @@ export type DspGateErrorCode =
   | 'dsp_write_disabled'
   | 'unknown_point'
   | 'not_writable'
+  | 'not_editable'
   | 'unsupported_kind'
   | 'bad_value'
   | 'out_of_range'
@@ -117,6 +126,25 @@ export interface DspChangeGateOptions {
   onChange?: ((state: DspWriteGateState) => void) | undefined;
   /** Current decoded value of a point, used only for the restatement. */
   getCurrent?: ((pointId: string) => DspPointValue | undefined) | undefined;
+  /**
+   * The catalog and watch config point ids are resolved against, read at each call so that a watch
+   * change applies to the next proposal and the next final confirm. Default: the built-in hand catalog.
+   */
+  pointSource?: (() => DspPointSource) | undefined;
+}
+
+/** What point ids are resolved against: the effective catalog and the watch config (B11). */
+export interface DspPointSource {
+  catalog: EffectiveCatalog;
+  watch: WatchConfig;
+}
+
+let builtinSource: DspPointSource | undefined;
+
+/** The built-in hand catalog with an empty watch config. Used when no point source is given. */
+export function builtinPointSource(): DspPointSource {
+  builtinSource ??= { catalog: buildEffectiveCatalog('builtin', builtinBasePoints(), null), watch: emptyWatchConfig() };
+  return builtinSource;
 }
 
 export interface ConfirmInput {
@@ -134,12 +162,12 @@ function formatNumber(value: number): string {
   return String(Number(value.toFixed(2)));
 }
 
-function formatValue(point: DspPoint | undefined, value: DspPointValue): string {
+function formatValue(kind: string, value: DspPointValue): string {
   if (typeof value === 'number') {
-    if (point?.kind === 'frequency') return `${formatNumber(value)} Hz`;
+    if (kind === 'frequency') return `${formatNumber(value)} Hz`;
     return `${formatNumber(value)} dB`;
   }
-  if (point?.kind === 'mute') return value ? 'muted' : 'unmuted';
+  if (kind === 'mute') return value ? 'muted' : 'unmuted';
   return value ? 'on' : 'off';
 }
 
@@ -157,49 +185,112 @@ function requireBoolean(value: unknown): boolean {
   return value;
 }
 
-/** Checks a point write request against the catalog and its kind. Returns the validated value. */
-function validatePointItem(pointId: string, value: unknown): { point: DspPoint; value: DspPointValue } {
-  const point = findPoint(pointId);
+/** Built-in hand catalog: the kinds the gate has always accepted for point writes. */
+const LEGACY_WRITE_KINDS: ReadonlySet<string> = new Set(['gain', 'boostcut', 'frequency', 'mute', 'onoff', 'bypass', 'polarity']);
+
+interface ResolvedPoint {
+  point: EffectivePoint;
+  /** True for the built-in hand catalog, whose existing rules apply unchanged. */
+  legacy: boolean;
+}
+
+/** Resolves a point id (raw key, slug or alias) through the effective catalog and applies the write rules. */
+function resolvePoint(pointId: string, source: DspPointSource): ResolvedPoint {
+  const point = source.catalog.find(pointId);
   if (!point) {
     throw new DspGateError('unknown_point', `unknown DSP point: ${pointId}`);
   }
-  if (!point.writable) {
-    throw new DspGateError('not_writable', `DSP point is read only: ${pointId}`);
+  const watchSetting = explicitEditable(source.catalog, source.watch, point);
+  if (source.catalog.source === 'builtin') {
+    if (!point.editable) {
+      throw new DspGateError('not_writable', `DSP point is read only: ${pointId}`);
+    }
+    if (!LEGACY_WRITE_KINDS.has(point.kind)) {
+      throw new DspGateError('unsupported_kind', `no write support for ${point.kind} points: ${pointId}`);
+    }
+    if (watchSetting === false) {
+      throw new DspGateError('not_editable', `DSP point is set not editable in the watch config: ${pointId}`);
+    }
+    return { point, legacy: true };
   }
-  switch (point.kind) {
+  // Generated catalog: default deny. Label layer, watch config and a verified editable kind must all allow it.
+  if (!point.editable || watchSetting !== true || !isEditableKind(point.kind, point.verified)) {
+    throw new DspGateError('not_editable', `DSP point is not editable: ${pointId}`);
+  }
+  return { point, legacy: false };
+}
+
+/** Checks a built-in point write value against the hand catalog's rules. Unchanged from before B11. */
+function validateLegacyValue(pointId: string, kind: string, value: unknown): DspPointValue {
+  switch (kind) {
     case 'gain': {
       const v = requireNumber(value);
       if (v < GAIN_MIN_DB || v > GAIN_MAX_DB) {
         throw new DspGateError('out_of_range', `${pointId}: gain must be between ${GAIN_MIN_DB} and ${GAIN_MAX_DB} dB`);
       }
-      return { point, value: v };
+      return v;
     }
     case 'boostcut': {
       const v = requireNumber(value);
       if (Math.abs(v) > BOOSTCUT_LIMIT_DB) {
         throw new DspGateError('out_of_range', `${pointId}: boost/cut must be within ±${BOOSTCUT_LIMIT_DB} dB`);
       }
-      return { point, value: v };
+      return v;
     }
     case 'frequency': {
       const v = requireNumber(value);
       if (v < FREQ_MIN_HZ || v > FREQ_MAX_HZ) {
         throw new DspGateError('out_of_range', `${pointId}: frequency must be between ${FREQ_MIN_HZ} and ${FREQ_MAX_HZ} Hz`);
       }
-      return { point, value: v };
+      return v;
     }
     case 'mute':
     case 'onoff':
     case 'bypass':
     case 'polarity':
-      return { point, value: requireBoolean(value) };
+      return requireBoolean(value);
     default:
-      throw new DspGateError('unsupported_kind', `no write support for ${point.kind} points: ${pointId}`);
+      throw new DspGateError('unsupported_kind', `no write support for ${kind} points: ${pointId}`);
   }
 }
 
+/**
+ * Checks a generated-catalog point write: type and fixed range, then the design min/max and the codec's
+ * range from classes.ts. Only gain, frequency and mute reach here (resolvePoint).
+ */
+function validateEditableValue(pointId: string, point: EffectivePoint, value: unknown): DspPointValue {
+  let checked: DspPointValue;
+  if (point.kind === 'mute') {
+    checked = requireBoolean(value);
+  } else {
+    const v = requireNumber(value);
+    if (point.kind === 'gain' && (v < GAIN_MIN_DB || v > GAIN_MAX_DB)) {
+      throw new DspGateError('out_of_range', `${pointId}: gain must be between ${GAIN_MIN_DB} and ${GAIN_MAX_DB} dB`);
+    }
+    if (point.kind === 'frequency' && (v < FREQ_MIN_HZ || v > FREQ_MAX_HZ)) {
+      throw new DspGateError('out_of_range', `${pointId}: frequency must be between ${FREQ_MIN_HZ} and ${FREQ_MAX_HZ} Hz`);
+    }
+    checked = v;
+  }
+  if (encodeEditable(point.kind, point.verified, checked, { min: point.min, max: point.max }) === null) {
+    throw new DspGateError('out_of_range', `${pointId}: value is outside the design range`);
+  }
+  return checked;
+}
+
+/** Validates a point write request against the source. Returns the resolved point and the validated value. */
+function validatePointItem(
+  pointId: string,
+  value: unknown,
+  source: DspPointSource,
+): { point: EffectivePoint; value: DspPointValue; legacy: boolean } {
+  const { point, legacy } = resolvePoint(pointId, source);
+  const checked = legacy ? validateLegacyValue(pointId, point.kind, value) : validateEditableValue(pointId, point, value);
+  return { point, value: checked, legacy };
+}
+
 /** Builds the SET (0x88) packet for a validated point write. */
-function buildPointPacket(point: DspPoint, value: DspPointValue): Buffer {
+function buildPointPacket(point: { objectAddress: number; paramId: number; kind: string }, value: DspPointValue): Buffer {
   const objectId = Buffer.from(objectIdBytes(point.objectAddress));
   let raw: number;
   switch (point.kind) {
@@ -229,6 +320,7 @@ export class DspChangeGate {
   private readonly now: () => number;
   private readonly ttlMs: number;
   private readonly getCurrent: ((pointId: string) => DspPointValue | undefined) | undefined;
+  private readonly pointSource: (() => DspPointSource) | undefined;
   private readonly records = new Map<string, ChangeRecord>();
   private readonly auditLog: DspAuditEntry[] = [];
 
@@ -242,6 +334,11 @@ export class DspChangeGate {
     this.now = options.now ?? (() => Date.now());
     this.ttlMs = options.ttlMs ?? DEFAULT_TTL_MS;
     this.getCurrent = options.getCurrent;
+    this.pointSource = options.pointSource;
+  }
+
+  private currentSource(): DspPointSource {
+    return this.pointSource ? this.pointSource() : builtinPointSource();
   }
 
   /** Effective mode: 'confirm' only when both layers are 'confirm'. */
@@ -400,13 +497,13 @@ export class DspChangeGate {
 
   private describe(item: ChangeItem): { view: ProposalItemView; line: string } {
     if (item.kind === 'point') {
-      const { point, value } = validatePointItem(item.pointId, item.value);
+      const { point, value } = validatePointItem(item.pointId, item.value, this.currentSource());
       const current = this.getCurrent?.(point.id);
-      const currentText = current === undefined ? 'unknown' : formatValue(point, current);
+      const currentText = current === undefined ? 'unknown' : formatValue(point.kind, current);
       const prefix = point.zone === 'pa' ? PA_PREFIX : '';
       return {
         view: { kind: 'point', label: point.label, zone: point.zone, pointId: point.id, value },
-        line: `${prefix}${point.label}: ${currentText} → ${formatValue(point, value)}`,
+        line: `${prefix}${point.label}: ${currentText} → ${formatValue(point.kind, value)}`,
       };
     }
     if (item.kind === 'preset') {
@@ -433,9 +530,10 @@ export class DspChangeGate {
 
   private buildActions(items: ChangeItem[]): Array<() => void> {
     const actions: Array<() => void> = [];
+    const source = this.currentSource();
     for (const item of items) {
       if (item.kind === 'point') {
-        const { point, value } = validatePointItem(item.pointId, item.value);
+        const { point, value } = validatePointItem(item.pointId, item.value, source);
         const packet = buildPointPacket(point, value);
         actions.push(() => this.send(packet));
       } else if (item.kind === 'preset') {

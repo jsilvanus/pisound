@@ -11,6 +11,7 @@ import type { DspZone } from './dsp/points.js';
 import {
   DspSetError,
   pointChangesFromBody,
+  pointValueChangesFromBody,
   routerChangesFromBody,
   sakastiChangesFromBody,
   videoChangesFromBody,
@@ -71,6 +72,7 @@ const GATE_HTTP_STATUS: Record<DspGateErrorCode, number> = {
   unknown_point: 404,
   unknown_change: 404,
   not_writable: 403,
+  not_editable: 403,
   unsupported_kind: 400,
   bad_value: 400,
   out_of_range: 400,
@@ -409,8 +411,10 @@ export function createServer(options: ServerOptions = {}): {
     }
   };
 
-  const proposeDsp = (reply: FastifyReply, build: () => ChangeItem[]) => {
+  // Loads the effective catalog and the watch config before a proposal resolves its point ids (B11).
+  const proposeDsp = async (reply: FastifyReply, build: () => ChangeItem[]) => {
     try {
+      await manager.primeDspPointSource();
       const proposal = manager.getDspGate().propose(build());
       return reply.status(202).send({ ok: true, status: 'pending', proposal });
     } catch (err: unknown) {
@@ -432,6 +436,11 @@ export function createServer(options: ServerOptions = {}): {
 
   app.post('/api/v1/dsp/inputs/video', async (req, reply) =>
     proposeDsp(reply, () => videoChangesFromBody(req.body))
+  );
+
+  // B11: generic propose for any editable point (raw key, slug or alias). Body {value}. Proposes only.
+  app.post<{ Params: { id: string }; Body: unknown }>('/api/v1/dsp/points/:id', async (req, reply) =>
+    proposeDsp(reply, () => pointValueChangesFromBody(req.params.id, req.body))
   );
 
   // 17c. DSP change gate: proposals (newest first) and audit log.

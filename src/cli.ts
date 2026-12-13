@@ -888,7 +888,8 @@ async function runDspCommand(args: string[]): Promise<void> {
       console.error(`  point ids: pisound dsp points --writable`);
       process.exit(1);
     }
-    await proposeDspChange('/api/v1/dsp/changes', { changes: [{ point: pointId, value }] });
+    // Propose only: prints the proposal id and the confirm commands. Never confirms.
+    await proposeDspChange(`/api/v1/dsp/points/${encodeURIComponent(pointId)}`, { value });
     return;
   }
 

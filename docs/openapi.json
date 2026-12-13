@@ -954,6 +954,22 @@
         }
       }
     },
+    "/api/v1/dsp/points/{id}": {
+      "post": {
+        "tags": ["dsp-write"],
+        "operationId": "proposePointValue",
+        "summary": "Propose a value for one editable point (gated)",
+        "description": "Generic propose for any point that is editable: the label layer says editable, the watch config says editable, and the kind is a verified editable kind (gain, frequency, mute). The id is a raw key, slug or alias. Nothing is sent: the proposal needs the confirmations (POST /api/v1/dsp/changes/{id}/confirm). Unlabelled points are zone pa and need two confirmations. Values outside the design range are refused with 400 out_of_range. A point that is not editable is refused with 403 not_editable.",
+        "parameters": [{ "name": "id", "in": "path", "required": true, "schema": { "type": "string" }, "description": "Raw key (o260.p300), slug or alias." }],
+        "requestBody": { "required": true, "content": { "application/json": { "schema": { "$ref": "#/components/schemas/PointValueBody" } } } },
+        "responses": {
+          "202": { "$ref": "#/components/responses/ProposalAccepted" },
+          "400": { "$ref": "#/components/responses/BadRequest" },
+          "403": { "$ref": "#/components/responses/DspWriteDisabled" },
+          "404": { "$ref": "#/components/responses/NotFound" }
+        }
+      }
+    },
     "/api/v1/dsp/sakasti": {
       "get": {
         "tags": ["dsp-read"],
@@ -2100,6 +2116,13 @@
       "PointValue": {
         "oneOf": [{ "type": "number" }, { "type": "boolean" }],
         "description": "dB for gain points, Hz for frequency points, boolean for mute, onoff and bypass points."
+      },
+      "PointValueBody": {
+        "type": "object",
+        "required": ["value"],
+        "properties": {
+          "value": { "$ref": "#/components/schemas/PointValue" }
+        }
       },
       "PointChangesBody": {
         "type": "object",

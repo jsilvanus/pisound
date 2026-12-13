@@ -96,6 +96,16 @@ export function pointChangesFromBody(body: unknown): ChangeItem[] {
   return ensureNonEmpty(items);
 }
 
+/** POST /api/v1/dsp/points/:id: body {value}. The id is a raw key, slug or alias; the gate resolves it (B11). */
+export function pointValueChangesFromBody(pointId: string, body: unknown): ChangeItem[] {
+  const b = asObject(body, 'body');
+  const value = b.value;
+  if (typeof value !== 'number' && typeof value !== 'boolean') {
+    throw badBody('body.value must be a number or a boolean');
+  }
+  return [point(pointId, value)];
+}
+
 /** POST /api/v1/dsp/sakasti: {gainDb?, muted?, hpf?: {bypass?, frequencyHz?}, eq?: [{band, bypass?, frequencyHz?, boostCutDb?}]}. */
 export function sakastiChangesFromBody(body: unknown): ChangeItem[] {
   const b = optionalObject(body, 'body');
