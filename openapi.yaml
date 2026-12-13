@@ -1282,15 +1282,190 @@ paths:
             application/json:
               schema:
                 type: object
+    post:
+      tags: [DSP Write]
+      summary: Propose Sakasti/Seimi changes (gated, zone sakasti)
+      description: >-
+        Convenience proposer. Builds point changes for sakasti.gain, sakasti.mute, sakasti.hpf.* and
+        sakasti.eq.bN.*. Needs one confirmation. Nothing is sent until the confirm call.
+      operationId: proposeSakasti
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                gainDb:
+                  type: number
+                muted:
+                  type: boolean
+                hpf:
+                  type: object
+                  properties:
+                    bypass:
+                      type: boolean
+                    frequencyHz:
+                      type: number
+                eq:
+                  type: array
+                  items:
+                    type: object
+                    required: [band]
+                    properties:
+                      band:
+                        type: integer
+                        minimum: 0
+                      bypass:
+                        type: boolean
+                      frequencyHz:
+                        type: number
+                      boostCutDb:
+                        type: number
+      responses:
+        "202":
+          description: Proposal created. Nothing has been sent to the DSP.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  ok:
+                    type: boolean
+                  status:
+                    type: string
+                  proposal:
+                    type: object
+        "400":
+          description: Bad body
+          content:
+            application/json:
+              schema:
+                type: object
+        "403":
+          description: Write gate off (dsp_write_disabled)
+          content:
+            application/json:
+              schema:
+                type: object
+
+  /api/v1/dsp/router/{in}/{out}:
+    post:
+      tags: [DSP Write]
+      summary: Propose a router crosspoint change (gated)
+      description: >-
+        Crosspoint in (input 1..14) into out (output 1..14). Zone follows the output: out 1-3 and 5-11 are
+        pa (two confirmations), out 4 is sakasti, out 12 radio, out 13-14 stream. Nothing is sent until the
+        confirm call.
+      operationId: proposeRouterCrosspoint
+      parameters:
+        - name: in
+          in: path
+          required: true
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 14
+        - name: out
+          in: path
+          required: true
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 14
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                on:
+                  type: boolean
+                gainDb:
+                  type: number
+      responses:
+        "202":
+          description: Proposal created. Nothing has been sent to the DSP.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  ok:
+                    type: boolean
+                  status:
+                    type: string
+                  proposal:
+                    type: object
+        "400":
+          description: Bad body or crosspoint out of range
+          content:
+            application/json:
+              schema:
+                type: object
+        "403":
+          description: Write gate off (dsp_write_disabled)
+          content:
+            application/json:
+              schema:
+                type: object
 
   /api/v1/dsp/inputs/video:
     get:
       tags: [DSP Read]
       summary: Get video inputs
-      operationId: getVideoInputs
+      operationId: getDspVideoInputs
       responses:
         "200":
           description: Video input configuration
+          content:
+            application/json:
+              schema:
+                type: object
+    post:
+      tags: [DSP Write]
+      summary: Propose VideoMix L/R gain or mute changes (gated, zone input)
+      description: >-
+        Body fields left and right (gain or mute for VideoMix L/R). Nothing is sent until the confirm call.
+      operationId: proposeVideoInputs
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                left: &videoChannelPatch
+                  type: object
+                  properties:
+                    gainDb:
+                      type: number
+                    muted:
+                      type: boolean
+                right: *videoChannelPatch
+      responses:
+        "202":
+          description: Proposal created. Nothing has been sent to the DSP.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  ok:
+                    type: boolean
+                  status:
+                    type: string
+                  proposal:
+                    type: object
+        "400":
+          description: Bad body
+          content:
+            application/json:
+              schema:
+                type: object
+        "403":
+          description: Write gate off (dsp_write_disabled)
           content:
             application/json:
               schema:

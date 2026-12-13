@@ -136,12 +136,18 @@ Environment variables:
 | Variable | Default | Meaning |
 |---|---|---|
 | `PISOUND_DSP_WRITE` | `off` | Hard layer of the write gate. `off` refuses every proposal (403 `dsp_write_disabled`). `confirm` allows the soft layer to open the gate. Any other value counts as `off`. |
-| `PISOUND_DSP_READ` | `1` | `0` disables the read-only subscriptions. |
-| `PISOUND_DSP_METERS` | off | `1` subscribes to the meter points. |
+| `PISOUND_DSP_READ` | `1` | `0` disables the read-only subscriptions (and sweeps, 409 `read_disabled`). |
+| `PISOUND_DSP_METERS` | off | Legacy switch: `1` subscribes to the meter points all the time. Normally meters are subscribed only while an SSE client is connected (see below). |
 | `PISOUND_DSP_METER_MS` | `500` | Meter subscription rate in milliseconds. |
-| `PISOUND_DSP_WATCH_PATH` | unset | Watch config file (visible, subscribe, rate and editable per point, see `/api/v1/dsp/watch`). Unset keeps the config in memory only. |
-| `PISOUND_DSP_MAX_SUBS` | `800` | Subscription budget: points with an effective subscribe. A PUT or PATCH over it is refused with 409. |
+| `PISOUND_DSP_DESIGN_PATH` | unset | The Audio Architect `.device` export (private, never committed). Used only to report catalog staleness in `GET /api/v1/dsp/drift` (SHA-256 against the catalog). |
+| `PISOUND_DSP_CATALOG_PATH` | unset | Generated catalog JSON, written by `pisound dsp import`. Unset: the built-in hand catalog (`docs/dsp-points.md`) is the fallback. A missing file falls back with a warning; a broken file stops the load. |
+| `PISOUND_DSP_LABELS_PATH` | unset | Label layer JSON (labels, zones, aliases, groups, editable), kept in the venue's private repo. Unset: nothing is labelled, so every point is zone `pa` and not editable. |
+| `PISOUND_DSP_WATCH_PATH` | unset | Watch config file (visible, subscribe, rate and editable per point, object or group; see `/api/v1/dsp/watch`). Written atomically. Unset keeps the config in memory only. |
+| `PISOUND_DSP_MAX_SUBS` | `800` | Subscription budget: points with an effective subscribe. A PUT or PATCH over it is refused with 409 `subscription_budget_exceeded`. |
+| `PISOUND_DSP_STALE_MS` | `30000` | Silence limit for non-meter points. After it the watchdog resubscribes the point and marks it `stale`. Meters use max(2 s, 5 intervals). |
 | `PISOUND_DSP_SWEEP_MAX` | `5000` | Most points one one-shot sweep (`POST /api/v1/dsp/sweep`, `pisound dsp sweep`) may cover. A larger selection is refused with 400 `sweep_too_large`. |
+
+The discovery variables are operated step by step in `docs/dsp-discovery.md`. This table is the one place where they are defined. CONTRACT.md and docs/picontrol-integration.md refer back here.
 
 Two layers gate every write (hard and soft; the effective mode is the stricter of the two):
 - **Hard**: `PISOUND_DSP_WRITE` from the environment, fixed for the life of the process.

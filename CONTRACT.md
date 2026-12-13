@@ -66,7 +66,7 @@ Every microphone channel has an assigned **Input Profile**:
 * `sali` (label "Puhemikit (Mic Mixer, ei Sali-pääsumma)") master is the Mic Mixer main fader: Obj 260 param 20000 (gain) and 20001 (mute). The picontrol "Sali" slider now moves this fader. Before this fix it moved the Saarnatuoli channel gain (param 0). The final PA sum is P72 Obj 361 (Main L/R), read only.
 * `striimi` master is P71 Output 13 gain (param 17920). The Striimi master has no mute, because the P71 router has no output mute. `POST /api/v1/mixes/striimi/master/mute` returns HTTP 409 `{"error":"no_master_mute"}` and sends nothing.
 * `webradio` master is RADIO VOL, Obj 360 (gain param 0, mute param 1).
-* `PISOUND_DSP_READ=0` disables the read-only DSP point subscriptions (default on).
+* `PISOUND_DSP_READ=0` cuts the read-only DSP subscriptions (variable defined in README.md section 6).
 
 ## 5. DSP read/set (Sakasti, router, outputs, video inputs)
 
@@ -76,9 +76,7 @@ Read views come from the DSP value cache (subscriptions only, nothing is sent). 
 * `PISOUND_DSP_WRITE`: hard layer of the write gate, `off` (default) or `confirm`. Any value other than `confirm` counts as `off`.
 * Soft layer (runtime, not an env var): `GET /api/v1/dsp/gate` returns `{hard, soft, effective}`; `PUT /api/v1/dsp/gate` with `{"mode":"off"|"confirm"}` sets it. Soft starts `off` at every start-up and is never `confirm` while hard is `off` (409 `hard_gate_off`). Effective is `confirm` only when both layers are `confirm`. The state is also in `GET /health` and `GET /api/v1/status` (`writeGate`), and the SSE event `gate_change` is sent when soft changes.
 * While the effective mode is `off`, every proposal (including the older mic and mix routes below) is refused with 403 `dsp_write_disabled`, and no state changes and nothing is sent.
-* `PISOUND_DSP_READ`: default `1`. `0` disables the read-only subscriptions.
-* `PISOUND_DSP_METERS`: off by default. `1` subscribes to the meter points.
-* `PISOUND_DSP_METER_MS`: default `500`. Meter subscription rate in ms.
+* Read, meter and discovery variables (`PISOUND_DSP_READ`, `PISOUND_DSP_METERS`, `PISOUND_DSP_METER_MS`, `PISOUND_DSP_DESIGN_PATH`, `PISOUND_DSP_CATALOG_PATH`, `PISOUND_DSP_LABELS_PATH`, `PISOUND_DSP_WATCH_PATH`, `PISOUND_DSP_MAX_SUBS`, `PISOUND_DSP_STALE_MS`, `PISOUND_DSP_SWEEP_MAX`) are defined once, with defaults, in README.md section 6. Operation is in `docs/dsp-discovery.md`.
 
 ### Zones
 * `pa`: anything that can reach the PA: Main L/R (P72), SUB, Kanttori outputs, mixer mains, output card mutes D1-D3 and E1-E4, delays, presets and reset.
@@ -101,7 +99,8 @@ Read views come from the DSP value cache (subscriptions only, nothing is sent). 
 * Confirm and audit: `POST /api/v1/dsp/changes/:id/confirm` `{"step", "restatementHash"?}`, `GET /api/v1/dsp/changes`.
 * Soft layer: `GET /api/v1/dsp/gate`, `PUT /api/v1/dsp/gate` `{"mode"}`.
 * Errors: 403 `dsp_write_disabled`, 404 `unknown_point`, `unknown_change`, `not_found`, 409 `wrong_step` or `hash_mismatch` or `already_applied` or `hard_gate_off`, 410 `expired`, 500 `send_failed`. Request shape errors are 400 (`bad_value` included).
-* OpenAPI 3.1 document: `GET /api/v1/openapi.json` (source `docs/openapi.json`). Point table: `docs/dsp-points.md` (`pnpm docs:points`).
+* DSP auto-discovery (read and watch): `GET /api/v1/dsp/catalog` (`?q=`, `?visible=1`), `GET /api/v1/dsp/catalog/:id`, `GET|PUT /api/v1/dsp/watch`, `PATCH /api/v1/dsp/watch/:target`, `POST /api/v1/dsp/sweep`, `GET /api/v1/dsp/sweep/:id`, `GET /api/v1/dsp/drift`. Sweeps and subscriptions send only SUBSCRIBE and UNSUBSCRIBE. Changing `editable` needs header `X-Pisound-Role: admin`, which only pigateway sets. Operation: `docs/dsp-discovery.md`.
+* OpenAPI 3.1 document: `GET /api/v1/openapi.json` (source `docs/openapi.json`). Point table: `docs/dsp-points.md`, the fallback catalog (`pnpm docs:points`). The live catalog comes from the design import when `PISOUND_DSP_CATALOG_PATH` is set.
 
 ### Confirmation flow
 1. Propose. The 202 response has `changeId`, `restatement` (exact text of the change), `restatementHash` and `requiredConfirmations`. Nothing is sent.
