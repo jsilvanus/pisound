@@ -1243,7 +1243,7 @@ export class SoundManager extends EventEmitter {
    * Resets all mixer parameters and channels to church default state:
    * - Recalls BLU-100 Parameter Preset Group 2 (ID 2: Wireless Defaults -10 dB reference in flash).
    * - Restores all channel sends back to their calibrated profile baseline volume (baseVolumePercent).
-   * - Restores channel mute states to default (Kapula 1, Saarna, Alttari unmuted; Parvi ambient only in stream; others muted).
+   * - Restores channel mute states to default (Kapula 1 (kapula1), Alttari R (wired1), Saarna (wired3) unmuted; others muted).
    * - Restores mix master levels (Sali 80%, Striimi 75%, WebRadio 85%, unmuted).
    * - Synchronizes all channels and master outputs with the physical BLU-100 DSP.
    */

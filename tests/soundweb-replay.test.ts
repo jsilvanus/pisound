@@ -244,6 +244,8 @@ test('replay: sweep of object 260 confirms every point when the DSP answers asyn
     assert.equal(job.confirmed, points.length, 'every subscribable point of object 260 is confirmed');
     // Points the subscription manager already holds are read from the cache and not unsubscribed,
     // so only some of the sweep's points show an UNSUBSCRIBE here.
+    // The UNSUBSCRIBE bytes may still be in flight when the job is done, so wait for them.
+    await waitFor(() => unsubscribed.size >= 1, 2000).catch(() => undefined);
     assert.ok(unsubscribed.size >= 1, 'sweep unsubscribed the points it subscribed');
   } finally {
     manager.close();
