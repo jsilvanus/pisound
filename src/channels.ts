@@ -229,7 +229,7 @@ export const DEFAULT_CHANNELS: MicChannelConfig[] = [
   // --- Fixed Wired Microphones on Mic Mixer (Obj 260) ---
   {
     id: 'wired1',
-    name: 'Alttari Vasen',
+    name: 'Alttari R',
     role: 'Alttaripöytä (Vasen mikrofoni)',
     group: 'wired',
     channelIndex: 14,
@@ -243,7 +243,7 @@ export const DEFAULT_CHANNELS: MicChannelConfig[] = [
   },
   {
     id: 'wired2',
-    name: 'Alttari Oikea',
+    name: 'Lukupulpetti',
     role: 'Alttaripöytä (Oikea mikrofoni)',
     group: 'wired',
     channelIndex: 15,
@@ -257,7 +257,7 @@ export const DEFAULT_CHANNELS: MicChannelConfig[] = [
   },
   {
     id: 'wired3',
-    name: 'Lukupulpetti',
+    name: 'Saarna',
     role: 'Lukupulpetti / Ambo (Kiinteä joutsenkaula)',
     group: 'wired',
     channelIndex: 16,
@@ -271,7 +271,7 @@ export const DEFAULT_CHANNELS: MicChannelConfig[] = [
   },
   {
     id: 'wired4',
-    name: 'Saarnatuoli',
+    name: 'AlttariL',
     role: 'Saarnatuoli (Kiinteä joutsenkaula)',
     group: 'wired',
     channelIndex: 17,
@@ -285,7 +285,7 @@ export const DEFAULT_CHANNELS: MicChannelConfig[] = [
   },
   {
     id: 'wired5',
-    name: 'Kuoro Vasen',
+    name: 'Alttari',
     role: 'Kuoromikrofoni (Vasen tila)',
     group: 'wired',
     channelIndex: 18,
@@ -299,7 +299,7 @@ export const DEFAULT_CHANNELS: MicChannelConfig[] = [
   },
   {
     id: 'wired6',
-    name: 'Kuoro Oikea',
+    name: 'Alttari II',
     role: 'Kuoromikrofoni (Oikea tila)',
     group: 'wired',
     channelIndex: 19,

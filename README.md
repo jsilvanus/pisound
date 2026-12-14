@@ -54,10 +54,10 @@ Sound and microphone controller service and CLI for **BSS Soundweb London (HiQne
 - `madonna4`–`madonna10`: Madonna 4–10 (Avustajat, näytelmät, esiintyjät)
 
 ### Wired Microphones 1–12+
-- `wired1` / `wired2`: Alttari Vasen & Oikea
-- `wired3`: Lukupulpetti (Ambo)
-- `wired4`: Saarnatuoli
-- `wired5` / `wired6`: Kuoro Vasen & Oikea
+- `wired1` / `wired2`: Alttari R & Lukupulpetti (Mic Mixer ch 2 & 3, design names)
+- `wired3`: Saarna (Mic Mixer ch 4)
+- `wired4`: AlttariL (Mic Mixer ch 1)
+- `wired5` / `wired6`: Alttari & Alttari II (Mic Mixer ch 5 & 6)
 - `wired7` / `wired8`: Urut Positiivi & Pääurut
 - `wired9`: Flyygeli / Piano
 - `wired10`–`wired12`: Lattiarasiat 1–3 (Kuori AV09, AV10, Parvi)
