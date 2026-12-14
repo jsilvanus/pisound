@@ -230,7 +230,7 @@ export const DEFAULT_CHANNELS: MicChannelConfig[] = [
   {
     id: 'wired1',
     name: 'Alttari R',
-    role: 'Alttaripöytä (Vasen mikrofoni)',
+    role: 'Alttaripöytä (Oikea mikrofoni)',
     group: 'wired',
     channelIndex: 14,
     isWireless: false,
@@ -244,7 +244,7 @@ export const DEFAULT_CHANNELS: MicChannelConfig[] = [
   {
     id: 'wired2',
     name: 'Lukupulpetti',
-    role: 'Alttaripöytä (Oikea mikrofoni)',
+    role: 'Lukupulpetti / Ambo (Kiinteä joutsenkaula)',
     group: 'wired',
     channelIndex: 15,
     isWireless: false,
@@ -258,7 +258,7 @@ export const DEFAULT_CHANNELS: MicChannelConfig[] = [
   {
     id: 'wired3',
     name: 'Saarna',
-    role: 'Lukupulpetti / Ambo (Kiinteä joutsenkaula)',
+    role: 'Saarnatuoli (Kiinteä joutsenkaula)',
     group: 'wired',
     channelIndex: 16,
     isWireless: false,
@@ -272,7 +272,7 @@ export const DEFAULT_CHANNELS: MicChannelConfig[] = [
   {
     id: 'wired4',
     name: 'AlttariL',
-    role: 'Saarnatuoli (Kiinteä joutsenkaula)',
+    role: 'Alttaripöytä (Vasen mikrofoni)',
     group: 'wired',
     channelIndex: 17,
     isWireless: false,
@@ -286,7 +286,7 @@ export const DEFAULT_CHANNELS: MicChannelConfig[] = [
   {
     id: 'wired5',
     name: 'Alttari',
-    role: 'Kuoromikrofoni (Vasen tila)',
+    role: 'Alttari (rooli vahvistettava, design-nimi)',
     group: 'wired',
     channelIndex: 18,
     isWireless: false,
@@ -300,7 +300,7 @@ export const DEFAULT_CHANNELS: MicChannelConfig[] = [
   {
     id: 'wired6',
     name: 'Alttari II',
-    role: 'Kuoromikrofoni (Oikea tila)',
+    role: 'Alttari II (rooli vahvistettava, design-nimi)',
     group: 'wired',
     channelIndex: 19,
     isWireless: false,
