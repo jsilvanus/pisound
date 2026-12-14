@@ -24,6 +24,12 @@ export class SoundwebClient extends EventEmitter {
   public lastError: string | null = null;
   public lastConnectedAt: string | null = null;
   public lastAttemptAt: string | null = null;
+  /** Frames that failed the checksum or the framing since start-up (diagnostics). */
+  public corruptCount = 0;
+  /** Cut-off frames that were skipped because a new STX started before their ETX. */
+  public restartCount = 0;
+  /** Hex of the most recent frame that failed to decode, for the log. */
+  public lastCorruptHex: string | null = null;
 
   constructor(options: SoundwebClientOptions = {}) {
     super();
@@ -153,7 +159,7 @@ export class SoundwebClient extends EventEmitter {
     this.incomingBuffer = Buffer.concat([this.incomingBuffer, chunk]);
 
     while (this.incomingBuffer.length >= 4) {
-      const startIndex = this.incomingBuffer.indexOf(STX);
+      let startIndex = this.incomingBuffer.indexOf(STX);
       if (startIndex === -1) {
         // No STX found, discard buffer
         this.incomingBuffer = Buffer.alloc(0);
@@ -167,6 +173,20 @@ export class SoundwebClient extends EventEmitter {
         break;
       }
 
+      // A raw STX inside the span is never part of a valid frame (the encoder escapes it), so it
+      // means the bytes before it were a cut-off frame. Start again at the last such STX: otherwise
+      // the stray start swallows the complete frame that follows it and that reply is lost.
+      const firstStart = startIndex;
+      let restart = this.incomingBuffer.indexOf(STX, startIndex + 1);
+      while (restart !== -1 && restart < endIndex) {
+        startIndex = restart;
+        restart = this.incomingBuffer.indexOf(STX, startIndex + 1);
+      }
+      if (startIndex !== firstStart) {
+        this.restartCount += 1;
+        this.emit('frame_restart', this.incomingBuffer.subarray(firstStart, startIndex));
+      }
+
       const rawPacket = this.incomingBuffer.subarray(startIndex, endIndex + 1);
       this.incomingBuffer = this.incomingBuffer.subarray(endIndex + 1);
 
@@ -174,6 +194,8 @@ export class SoundwebClient extends EventEmitter {
       if (decodedBody) {
         this.emit('message', decodedBody);
       } else {
+        this.corruptCount += 1;
+        this.lastCorruptHex = rawPacket.toString('hex');
         this.emit('corrupt_packet', rawPacket);
       }
     }

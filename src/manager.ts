@@ -1421,6 +1421,16 @@ export class SoundManager extends EventEmitter {
       });
     });
 
+    // Frames that do not decode are dropped; log the first few and then every 100th, with the bytes,
+    // so a reply lost on the wire shows up in the journal instead of as silent "No answer" sweeps.
+    this.soundweb.on('corrupt_packet', (raw: Buffer) => {
+      if (!(this.soundweb instanceof SoundwebClient)) return;
+      const n = this.soundweb.corruptCount;
+      if (n <= 5 || n % 100 === 0) {
+        console.warn(`DSP frame dropped (checksum or framing), count ${n}: ${raw.toString('hex')}`);
+      }
+    });
+
     // Two-way synchronization: handle parameter changes arriving from physical DSP (AMX, iPad Mika)
     this.soundweb.on('message', (body: Buffer) => {
       this.handleIncomingLondonDi(body);
