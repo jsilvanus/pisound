@@ -12,7 +12,7 @@ const OPENAPI_YAML_FILE = resolve(REPO_ROOT, 'openapi.yaml');
 /** DSP read, watch, sweep, drift, catalog and meter lease routes: the ones openapi.yaml must document (B10, B16). */
 const YAML_DSP_PREFIXES = ['/api/v1/dsp/watch', '/api/v1/dsp/sweep', '/api/v1/dsp/drift', '/api/v1/dsp/catalog', '/api/v1/dsp/values', '/api/v1/dsp/meters'];
 const HTTP_METHODS = ['get', 'post', 'put', 'delete', 'patch'];
-const KNOWN_TAGS = new Set(['core', 'mics', 'mixes', 'presets', 'dsp-read', 'dsp-write', 'dsp-watch', 'dsp-sweep', 'dsp-meters']);
+const KNOWN_TAGS = new Set(['core', 'mics', 'mixes', 'presets', 'dsp-read', 'dsp-write', 'dsp-watch', 'dsp-sweep', 'dsp-meters', 'feedback-guard']);
 
 /** Fastify ':param' pattern to OpenAPI '{param}'. */
 const toOpenApiPath = (path: string): string => path.replace(/:([A-Za-z_][A-Za-z0-9_]*)/g, '{$1}');

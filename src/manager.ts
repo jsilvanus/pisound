@@ -71,6 +71,7 @@ import {
   type DspPointValue,
 } from './dsp/gate.js';
 import { AgcGate, type AgcGateMode, type AgcGateState } from './dsp/agc-gate.js';
+import { FeedbackGuard, type FeedbackGuardMode, type FeedbackGuardState, type FeedbackReport } from './dsp/feedback-guard.js';
 import type { EffectiveCatalog } from './dsp/discovery/labels.js';
 import {
   WatchStore,
@@ -135,6 +136,9 @@ export interface SoundManagerOptions {
   agcWriteMode?: AgcGateMode | undefined;
   /** Soft layer of the AGC gate (runtime). Default 'off' at every start-up. Ignored unless hard is 'bypass'. */
   agcSoftMode?: AgcGateMode | undefined;
+  /** Hard layer of the feedback guard. Overrides PISOUND_FEEDBACK_GUARD. Default: from the environment (off). */
+  feedbackGuardMode?: string | undefined;
+  feedbackGuardSoftMode?: FeedbackGuardMode | undefined;
   /** Effective catalog for the watch config. Default: loadEffectiveCatalog() from the environment. */
   effectiveCatalog?: EffectiveCatalog | undefined;
   /** Watch config file. Default: PISOUND_DSP_WATCH_PATH. Unset means the config is kept in memory only. */
@@ -167,6 +171,7 @@ export class SoundManager extends EventEmitter {
   private readonly dspCache = new DspValueCache();
   private readonly dspGate: DspChangeGate;
   private readonly agcGate: AgcGate;
+  private readonly feedbackGuard: FeedbackGuard;
   private readonly watchStore: WatchStore;
   private readonly watchMaxSubs: number;
   private readonly watchWarnings: string[];
@@ -312,6 +317,17 @@ export class SoundManager extends EventEmitter {
       softMode: options.agcSoftMode,
       onChange: (state) => {
         this.emit('agc_gate_change', state);
+      },
+    });
+
+    this.feedbackGuard = new FeedbackGuard({
+      mode: options.feedbackGuardMode,
+      softMode: options.feedbackGuardSoftMode,
+      send: (packet) => {
+        this.soundweb.send(packet);
+      },
+      onChange: (state) => {
+        this.emit('feedback_guard_change', state);
       },
     });
 
@@ -924,6 +940,24 @@ export class SoundManager extends EventEmitter {
   }
 
   /** Both layers of the AGC gate (hard, soft, effective). */
+  public getFeedbackGuardState(): FeedbackGuardState {
+    return this.feedbackGuard.getState();
+  }
+
+  /** Soft layer switch. Throws FeedbackGuardError when hard is lower or the arming restatement is missing. */
+  public setFeedbackGuardSoft(mode: FeedbackGuardMode, restatement?: string): FeedbackGuardState {
+    return this.feedbackGuard.setSoft(mode, restatement);
+  }
+
+  public clearFeedbackGuardBanner(): FeedbackGuardState {
+    return this.feedbackGuard.clearBanner();
+  }
+
+  /** Confirmed report from pivoice. Alert records it; mute mutes the PA outputs only. */
+  public reportFeedback(report: FeedbackReport) {
+    return this.feedbackGuard.onReport(report);
+  }
+
   public getAgcGateState(): AgcGateState {
     return this.agcGate.getState();
   }
