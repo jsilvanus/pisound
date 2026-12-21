@@ -18,6 +18,7 @@
   ],
   "tags": [
     { "name": "core", "description": "Health, probe, status, profiles, events and this document." },
+    { "name": "feedback-guard", "description": "PA feedback guard. Reports come from pivoice. Mode alert records only; mute (armed with the exact restatement) mutes Main L and Main R and never unmutes. Off at every start." },
     { "name": "mics", "description": "Microphone channels and mic groups. State, toggle, solo, volume, profile and group mute are proposals through the DSP write gate (202). AGC and EQ are local configuration and send nothing." },
     { "name": "mixes", "description": "Audio mixes (sali, striimi, webradio) and channel sends. Master and channel writes are proposals through the DSP write gate (202)." },
     { "name": "presets", "description": "Routing presets and reset. Zone pa: proposed, then confirmed through the gate." },
@@ -777,6 +778,57 @@
         }
       }
     },
+  "/api/v1/feedback-guard": {
+    "get": {
+      "operationId": "getFeedbackGuard",
+      "tags": ["feedback-guard"],
+      "summary": "PA feedback guard state: hard, soft and effective mode, banner, and the event log.",
+      "responses": { "200": { "description": "Guard state." } }
+    },
+    "put": {
+      "operationId": "setFeedbackGuard",
+      "tags": ["feedback-guard"],
+      "summary": "Soft layer switch. Cannot be above PISOUND_FEEDBACK_GUARD. Mode mute needs restatement equal to armingRestatement (the PA arming step, two confirmations given in the project thread).",
+      "requestBody": {
+        "required": true,
+        "content": { "application/json": { "schema": { "type": "object", "required": ["mode"], "additionalProperties": false, "properties": {
+          "mode": { "type": "string", "enum": ["off", "alert", "mute"] },
+          "restatement": { "type": "string", "description": "Required to arm mute: the exact armingRestatement text" }
+        } } } }
+      },
+      "responses": {
+        "200": { "description": "Guard state after the change." },
+        "400": { "description": "Bad mode" },
+        "409": { "description": "hard_gate_off or restatement_required" }
+      }
+    }
+  },
+  "/api/v1/feedback-guard/clear-banner": {
+    "post": {
+      "operationId": "clearFeedbackGuardBanner",
+      "tags": ["feedback-guard"],
+      "summary": "Clears the muted-by-guard banner. Does not touch the DSP; unmuting is a person's action through the normal gate.",
+      "responses": { "200": { "description": "Guard state." } }
+    }
+  },
+  "/api/v1/feedback-guard/report": {
+    "post": {
+      "operationId": "reportFeedback",
+      "tags": ["feedback-guard"],
+      "summary": "A confirmed feedback report from pivoice. Alert records it. Mute (when armed) mutes Main L and Main R only, never unmutes.",
+      "requestBody": {
+        "required": true,
+        "content": { "application/json": { "schema": { "type": "object", "required": ["freqHz", "levelDbfs", "prominenceDb", "growthDb", "windows", "at"], "properties": {
+          "freqHz": { "type": "number" }, "levelDbfs": { "type": "number" }, "prominenceDb": { "type": "number" },
+          "growthDb": { "type": "number" }, "windows": { "type": "integer" }, "at": { "type": "number" }, "source": { "type": "string" }
+        } } } }
+      },
+      "responses": {
+        "202": { "description": "The recorded event with effective mode and action." },
+        "400": { "description": "bad_report" }
+      }
+    }
+  },
   "/api/v1/agc/gate": {
     "get": {
       "tags": ["dsp-write"],

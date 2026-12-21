@@ -5,6 +5,7 @@ import fastify, { type FastifyInstance, type FastifyReply } from 'fastify';
 import { ManagerInputError, SoundManager } from './manager.js';
 import { DspGateError, type ChangeItem, type DspGateErrorCode, type DspProposal } from './dsp/gate.js';
 import { AgcGateError } from './dsp/agc-gate.js';
+import { ARMING_RESTATEMENT, FeedbackGuardError, type FeedbackGuardMode } from './dsp/feedback-guard.js';
 import { WatchError, type WatchErrorCode } from './dsp/discovery/watch.js';
 import { MeterLeaseError } from './dsp/discovery/meter-leases.js';
 import { SweepError } from './dsp/discovery/sweep.js';
@@ -489,6 +490,47 @@ export function createServer(options: ServerOptions = {}): {
       }
       return replyGateError(reply, err);
     }
+  });
+
+  // 17c4. PA feedback guard (pivoice reports). Off by default; soft layer only. Mute touches only Main L/R mute.
+  app.get('/api/v1/feedback-guard', async () => ({ ...manager.getFeedbackGuardState(), armingRestatement: ARMING_RESTATEMENT }));
+
+  app.put<{ Body: { mode?: unknown; restatement?: unknown } }>('/api/v1/feedback-guard', async (req, reply) => {
+    const mode = req.body?.mode;
+    if (mode !== 'off' && mode !== 'alert' && mode !== 'mute') {
+      return reply.status(400).send({ error: 'bad_mode', message: "Field 'mode' must be 'off', 'alert' or 'mute'" });
+    }
+    const restatement = typeof req.body?.restatement === 'string' ? req.body.restatement : undefined;
+    try {
+      return manager.setFeedbackGuardSoft(mode as FeedbackGuardMode, restatement);
+    } catch (err: unknown) {
+      if (err instanceof FeedbackGuardError) {
+        return reply.status(409).send({ error: err.code, message: err.message });
+      }
+      return replyGateError(reply, err);
+    }
+  });
+
+  app.post('/api/v1/feedback-guard/clear-banner', async () => manager.clearFeedbackGuardBanner());
+
+  app.post<{ Body: Record<string, unknown> }>('/api/v1/feedback-guard/report', async (req, reply) => {
+    const b = req.body ?? {};
+    const nums = ['freqHz', 'levelDbfs', 'prominenceDb', 'growthDb', 'windows', 'at'] as const;
+    for (const key of nums) {
+      if (typeof b[key] !== 'number' || !Number.isFinite(b[key] as number)) {
+        return reply.status(400).send({ error: 'bad_report', message: `${key} must be a finite number` });
+      }
+    }
+    const event = manager.reportFeedback({
+      freqHz: b.freqHz as number,
+      levelDbfs: b.levelDbfs as number,
+      prominenceDb: b.prominenceDb as number,
+      growthDb: b.growthDb as number,
+      windows: b.windows as number,
+      at: b.at as number,
+      ...(typeof b.source === 'string' ? { source: b.source.slice(0, 32) } : {}),
+    });
+    return reply.status(202).send(event);
   });
 
   // 17d. DSP read API. GET only: these read the value cache and the catalog and never send to the DSP.
