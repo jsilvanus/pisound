@@ -3,7 +3,8 @@
  *
  * Modes, ordered off < alert < mute. Effective = the lower of the two layers:
  * - hard: PISOUND_FEEDBACK_GUARD (env, or the `mode` option). 'alert' and 'mute' are honoured, anything else is 'off'.
- * - soft: runtime switch, starts 'off' at every construction. Cannot be above hard.
+ * - soft: runtime switch. Starts at PISOUND_FEEDBACK_GUARD_START (default off), never above alert at start-up,
+ *   so mute is never on after a restart. Cannot be above hard. A restart always returns to the env start value.
  *
  * 'alert' only records the report. 'mute' sends mute = 1 to the two Main (PA) outputs, and nothing else:
  * there is no unmute and no level change in this module. Unmuting is done by a person through the
@@ -80,6 +81,10 @@ function parseMode(value: unknown): FeedbackGuardMode {
   return value === 'alert' || value === 'mute' ? value : 'off';
 }
 
+function lowerMode(a: FeedbackGuardMode, b: FeedbackGuardMode): FeedbackGuardMode {
+  return RANK[a] <= RANK[b] ? a : b;
+}
+
 export class FeedbackGuard {
   private readonly hard: FeedbackGuardMode;
   private soft: FeedbackGuardMode;
@@ -92,7 +97,10 @@ export class FeedbackGuard {
 
   constructor(options: FeedbackGuardOptions) {
     this.hard = parseMode(options.mode ?? process.env.PISOUND_FEEDBACK_GUARD);
-    this.soft = RANK[parseMode(options.softMode)] <= RANK[this.hard] ? parseMode(options.softMode) : 'off';
+    // Start-up value of the soft layer: from PISOUND_FEEDBACK_GUARD_START (or the option), never above alert,
+    // so mute is never on at start-up, and never above hard.
+    const requested = parseMode(options.softMode ?? process.env.PISOUND_FEEDBACK_GUARD_START);
+    this.soft = lowerMode(lowerMode(requested, 'alert'), this.hard);
     this.send = options.send;
     this.now = options.now ?? Date.now;
     this.onChange = options.onChange;
