@@ -71,3 +71,40 @@ test('event log is bounded', () => {
   for (let i = 0; i < 80; i++) guard.onReport(REPORT);
   assert.equal(guard.getState().events.length, 50);
 });
+
+
+test('start-up soft layer comes from the env start value and never starts in mute', () => {
+  const prevStart = process.env.PISOUND_FEEDBACK_GUARD_START;
+  try {
+    process.env.PISOUND_FEEDBACK_GUARD_START = 'alert';
+    const alert = new FeedbackGuard({ mode: 'mute', send: () => {} });
+    assert.equal(alert.getState().soft, 'alert');
+    assert.equal(alert.getState().effective, 'alert');
+
+    process.env.PISOUND_FEEDBACK_GUARD_START = 'mute';
+    const capped = new FeedbackGuard({ mode: 'mute', send: () => {} });
+    assert.equal(capped.getState().soft, 'alert', 'mute in the env must start at alert');
+
+    process.env.PISOUND_FEEDBACK_GUARD_START = 'off';
+    assert.equal(new FeedbackGuard({ mode: 'mute', send: () => {} }).getState().soft, 'off');
+
+    delete process.env.PISOUND_FEEDBACK_GUARD_START;
+    assert.equal(new FeedbackGuard({ mode: 'mute', send: () => {} }).getState().soft, 'off');
+  } finally {
+    if (prevStart === undefined) delete process.env.PISOUND_FEEDBACK_GUARD_START; else process.env.PISOUND_FEEDBACK_GUARD_START = prevStart;
+  }
+});
+
+test('a guard started at alert with hard mute does not mute on a report until armed', () => {
+  const sent: Buffer[] = [];
+  const guard = new FeedbackGuard({ mode: 'mute', softMode: 'mute', send: (p) => sent.push(p), now: () => 1 });
+  assert.equal(guard.getState().soft, 'alert');
+  const ev = guard.onReport(REPORT);
+  assert.equal(ev.action, 'alert');
+  assert.equal(sent.length, 0);
+});
+
+test('a start-up value cannot exceed the hard layer', () => {
+  const guard = new FeedbackGuard({ mode: 'off', softMode: 'alert', send: () => {} });
+  assert.equal(guard.getState().soft, 'off');
+});
