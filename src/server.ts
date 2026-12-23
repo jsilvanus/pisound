@@ -1,7 +1,17 @@
 import { readFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import fastify, { type FastifyInstance, type FastifyReply } from 'fastify';
+import fastify, { type FastifyInstance, type FastifyReply, type FastifyRequest } from 'fastify';
+import {
+  PUBLIC_ROUTES,
+  decide,
+  levelAtLeast,
+  readAccessKeys,
+  readEnforceMode,
+  type AccessKey,
+  type AccessLevel,
+  type EnforceMode,
+} from './access.js';
 import { ManagerInputError, SoundManager } from './manager.js';
 import { DspGateError, type ChangeItem, type DspGateErrorCode, type DspProposal } from './dsp/gate.js';
 import { AgcGateError } from './dsp/agc-gate.js';
@@ -66,6 +76,15 @@ export interface ServerOptions {
   enableTelemetry?: boolean | undefined;
   telemetryHost?: string | undefined;
   telemetryPort?: number | undefined;
+  /** Access enforcement and level keys. Default: read from PISOUND_ACCESS_ENFORCE and PISOUND_KEY_<LEVEL>. */
+  access?: { mode: EnforceMode; keys: AccessKey[] } | undefined;
+}
+
+declare module 'fastify' {
+  interface FastifyRequest {
+    /** Level of the verified token on this request, if any (set by the access hook). */
+    accessLevel?: AccessLevel | undefined;
+  }
 }
 
 /** HTTP status for each DSP change gate error code. */
@@ -162,6 +181,7 @@ export function createServer(options: ServerOptions = {}): {
   const manager = options.manager ?? new SoundManager();
   const port = options.port ?? parseInt(process.env.PISOUND_PORT || '3105', 10);
   const host = options.host ?? (process.env.PISOUND_HOST || '0.0.0.0');
+  const access = options.access ?? { mode: readEnforceMode(), keys: readAccessKeys() };
 
   let telemetrySender: TelemetrySender | undefined;
   if (options.enableTelemetry !== false && process.env.PISOUND_TELEMETRY !== '0') {
@@ -179,6 +199,35 @@ export function createServer(options: ServerOptions = {}): {
     if (req.method === 'OPTIONS') {
       return reply.status(204).send();
     }
+  });
+
+  // Access levels (docs/access-levels in piecosystem). `off` serves everything as before.
+  // `log` serves but logs each refusal. `on` answers 401 (no or unknown token) or 403 (level too low).
+  app.decorateRequest('accessLevel', undefined);
+  app.addHook('onRequest', async (req, reply) => {
+    if (access.mode === 'off') return;
+    const pattern = req.routeOptions.url;
+    if (pattern === undefined || PUBLIC_ROUTES.has(`${req.method} ${pattern}`)) return;
+    const decision = decide(req.method, pattern, req.headers.authorization, access.keys);
+    req.accessLevel = decision.presented;
+    if (decision.allowed) return;
+    if (access.mode === 'log') {
+      console.warn(
+        JSON.stringify({
+          event: 'access_would_refuse',
+          method: req.method,
+          route: pattern,
+          status: decision.status,
+          required: decision.required,
+          presented: decision.presented ?? null,
+        }),
+      );
+      return;
+    }
+    return reply.status(decision.status).send({
+      error: decision.status === 401 ? 'unauthorized' : 'forbidden',
+      required: decision.required,
+    });
   });
 
   // 1. Health check with ecosystem & probe metadata
@@ -586,7 +635,12 @@ export function createServer(options: ServerOptions = {}): {
 
   // 17e. Watch config (B6): which points are visible, subscribed, rated and editable. Stores config only;
   // it does not change what is subscribed (B7). Changing `editable` needs header X-Pisound-Role: admin.
-  const roleOf = (req: { headers: Record<string, string | string[] | undefined> }): string | undefined => {
+  // In `on` mode the role comes only from a verified token of level admin; the header is ignored.
+  // In `off` and `log` modes the header still works as before (it is self-declared, so `on` retires it).
+  const roleOf = (req: FastifyRequest): string | undefined => {
+    if (access.mode === 'on') {
+      return req.accessLevel !== undefined && levelAtLeast(req.accessLevel, 'admin') ? 'admin' : undefined;
+    }
     const v = req.headers['x-pisound-role'];
     return typeof v === 'string' ? v : undefined;
   };
