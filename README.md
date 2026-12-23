@@ -200,3 +200,19 @@ This project is an integral component of the [Pi Production Ecosystem](file:///d
 > [!IMPORTANT]
 > Any changes to this repository's architectural role, API routes, communication protocols, exposed ports, dependencies, or runtime status **must be documented in the central `piecosystem` coordination repository** (`docs/projects-catalog.md` and `docs/inter-service-matrix.md`).
 > Always verify cross-system health with `npm run status` in `D:\piecosystem`.
+
+## 7. Access levels
+
+Levels, each including the ones below: `view` < `content-creation` < `operate` < `setup` < `admin` (shared contract: piecosystem `docs/access-levels.md`).
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `PISOUND_ACCESS_ENFORCE` | `off` | `off`: no check, as before. `log`: check and log each refusal (`access_would_refuse`), still serve. `on`: 401 without a valid token, 403 when the token's level is too low. Any other value counts as `off`. |
+| `PISOUND_KEY_VIEW`, `PISOUND_KEY_CONTENT_CREATION`, `PISOUND_KEY_OPERATE`, `PISOUND_KEY_SETUP`, `PISOUND_KEY_ADMIN` | unset | One static key per level for app-to-app and machine callers, sent as `Authorization: Bearer <key>`. A key has exactly one level; a higher key passes lower routes. Empty values are ignored. |
+
+- `GET /health` is always open.
+- Every other route has a level in `src/access.ts` (`ROUTE_LEVELS`). GET defaults to `view`; any other unlisted route is `admin` (fail closed). A test fails if a non-GET route has no level.
+- In `on` mode the watch `editable` change needs an admin token. The `X-Pisound-Role` header is ignored; in `off` and `log` it still works as before.
+- Sound is not a level. The DSP write gate, the PA gate, the feedback guard and the confirmations apply at every level.
+- The CLI sends `PISOUND_TOKEN` as a Bearer token when it is set.
+- Tunnus person tokens are not verified here yet. Only the level keys are accepted, so `on` needs callers to send a key.

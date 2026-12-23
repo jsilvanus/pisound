@@ -42,6 +42,9 @@ const API_BASE = process.env.PISOUND_API_URL || 'http://127.0.0.1:3105';
 async function fetchJson<T>(path: string, options: RequestInit = {}): Promise<T> {
   const url = `${API_BASE}${path}`;
   const headers: Record<string, string> = { ...(options.headers as Record<string, string>) };
+  if (process.env.PISOUND_TOKEN && !headers.Authorization) {
+    headers.Authorization = `Bearer ${process.env.PISOUND_TOKEN}`;
+  }
   if (options.body && !headers['Content-Type']) {
     headers['Content-Type'] = 'application/json';
   }
